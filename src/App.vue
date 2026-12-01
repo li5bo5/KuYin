@@ -9,13 +9,30 @@
     <div class="main-body">
       <NavigationRail />
       <main class="page-content">
-        <DiscoverView v-show="appStore.currentTab === 'discover' && !appStore.activePlaylist" />
-        <DailyRecView v-show="appStore.currentTab === 'daily' && !appStore.activePlaylist" />
-        <RankingsView v-show="appStore.currentTab === 'rankings' && !appStore.activePlaylist" />
-        <LibraryView v-show="appStore.currentTab === 'library' && !appStore.activePlaylist" />
-        <SearchView v-show="appStore.currentTab === 'search' && !appStore.activePlaylist" />
-        <HistoryView v-show="appStore.currentTab === 'history' && !appStore.activePlaylist" />
-        <SettingsView v-show="appStore.currentTab === 'settings' && !appStore.activePlaylist" />
+        <DiscoverView
+          v-if="visitedTabs.discover"
+          v-show="appStore.currentTab === 'discover' && !appStore.activePlaylist"
+        />
+        <RankingsView
+          v-if="visitedTabs.rankings"
+          v-show="appStore.currentTab === 'rankings' && !appStore.activePlaylist"
+        />
+        <LibraryView
+          v-if="visitedTabs.library"
+          v-show="appStore.currentTab === 'library' && !appStore.activePlaylist"
+        />
+        <SearchView
+          v-if="visitedTabs.search"
+          v-show="appStore.currentTab === 'search' && !appStore.activePlaylist"
+        />
+        <HistoryView
+          v-if="visitedTabs.history"
+          v-show="appStore.currentTab === 'history' && !appStore.activePlaylist"
+        />
+        <SettingsView
+          v-if="visitedTabs.settings"
+          v-show="appStore.currentTab === 'settings' && !appStore.activePlaylist"
+        />
         <PlaylistDetailView v-if="appStore.activePlaylist" />
       </main>
     </div>
@@ -27,7 +44,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue';
+import { reactive, watch, onMounted, onUnmounted } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { useAppStore, type NavTab } from './stores/app';
@@ -41,7 +58,6 @@ import QueueDrawer from './components/QueueDrawer.vue';
 import LoginModal from './components/LoginModal.vue';
 
 import DiscoverView from './views/DiscoverView.vue';
-import DailyRecView from './views/DailyRecView.vue';
 import RankingsView from './views/RankingsView.vue';
 import LibraryView from './views/LibraryView.vue';
 import SearchView from './views/SearchView.vue';
@@ -52,6 +68,23 @@ import PlaylistDetailView from './views/PlaylistDetailView.vue';
 const appStore = useAppStore();
 const playerStore = usePlayerStore();
 let unlistenTrayNav: UnlistenFn | null = null;
+
+// 按需挂载各导航页：冷启动仅加载发现页，切换至其他页面时首次挂载并保活，避免冷启动并发请求与冗余 DOM
+const visitedTabs = reactive<Record<NavTab, boolean>>({
+  discover: true,
+  rankings: false,
+  library: false,
+  search: false,
+  history: false,
+  settings: false,
+});
+
+watch(
+  () => appStore.currentTab,
+  (tab) => {
+    visitedTabs[tab] = true;
+  }
+);
 
 onMounted(async () => {
   await appStore.initApp();

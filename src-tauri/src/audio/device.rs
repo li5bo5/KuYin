@@ -21,10 +21,8 @@ static DEVICE_WATCHER: OnceLock<DeviceWatcher> = OnceLock::new();
 
 #[derive(Clone, Debug)]
 pub enum DeviceWatchEvent {
-    Added,
     Removed(String),
-    Updated,
-    DefaultChanged,
+    Changed,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -47,7 +45,7 @@ impl DeviceManager {
                 DefaultAudioRenderDeviceChangedEventArgs,
             >::new(
                 move |_sender, _args| {
-                    let _ = tx_default.send(DeviceWatchEvent::DefaultChanged);
+                    let _ = tx_default.send(DeviceWatchEvent::Changed);
                     Ok(())
                 },
             ));
@@ -59,7 +57,7 @@ impl DeviceManager {
                         DeviceWatcher,
                         DeviceInformation,
                     >::new(move |_w, _info| {
-                        let _ = tx_added.send(DeviceWatchEvent::Added);
+                        let _ = tx_added.send(DeviceWatchEvent::Changed);
                         Ok(())
                     }));
 
@@ -82,7 +80,7 @@ impl DeviceManager {
                         DeviceWatcher,
                         DeviceInformationUpdate,
                     >::new(move |_w, _upd| {
-                        let _ = tx_updated.send(DeviceWatchEvent::Updated);
+                        let _ = tx_updated.send(DeviceWatchEvent::Changed);
                         Ok(())
                     }));
 
@@ -98,47 +96,51 @@ impl DeviceManager {
         }
     }
 
-    /// 枚举当前系统所有已启用且在线的音频输出渲染设备
+    /// 枚举当前系统所有已启用且在线的音频输出渲染设备（隔离阻塞 WinRT 等待至专用阻塞线程池）
     pub async fn list_output_devices() -> Result<Vec<AudioDeviceInfo>, String> {
         #[cfg(windows)]
         {
-            let selector = MediaDevice::GetAudioRenderSelector()
-                .map_err(|e| format!("获取音频选择器失败: {e:?}"))?;
+            tokio::task::spawn_blocking(|| {
+                let selector = MediaDevice::GetAudioRenderSelector()
+                    .map_err(|e| format!("获取音频选择器失败: {e:?}"))?;
 
-            let async_op = DeviceInformation::FindAllAsyncAqsFilter(&selector)
-                .map_err(|e| format!("查询设备列表失败: {e:?}"))?;
-            let devices = async_op
-                .get()
-                .map_err(|e| format!("等待设备列表完成失败: {e:?}"))?;
+                let async_op = DeviceInformation::FindAllAsyncAqsFilter(&selector)
+                    .map_err(|e| format!("查询设备列表失败: {e:?}"))?;
+                let devices = async_op
+                    .get()
+                    .map_err(|e| format!("等待设备列表完成失败: {e:?}"))?;
 
-            let default_id = MediaDevice::GetDefaultAudioRenderId(AudioDeviceRole::Default)
-                .map(|h| h.to_string())
-                .unwrap_or_default();
+                let default_id = MediaDevice::GetDefaultAudioRenderId(AudioDeviceRole::Default)
+                    .map(|h| h.to_string())
+                    .unwrap_or_default();
 
-            let mut list = Vec::new();
-            for i in 0..devices.Size().unwrap_or(0) {
-                if let Ok(dev) = devices.GetAt(i) {
-                    if !dev.IsEnabled().unwrap_or(true) {
-                        continue;
+                let mut list = Vec::new();
+                for i in 0..devices.Size().unwrap_or(0) {
+                    if let Ok(dev) = devices.GetAt(i) {
+                        if !dev.IsEnabled().unwrap_or(true) {
+                            continue;
+                        }
+                        let id = dev.Id().map(|h| h.to_string()).unwrap_or_default();
+                        if id.is_empty() {
+                            continue;
+                        }
+                        let name = dev
+                            .Name()
+                            .map(|h| h.to_string())
+                            .unwrap_or_else(|_| "未知音频设备".to_string());
+                        let is_default = id == default_id;
+
+                        list.push(AudioDeviceInfo {
+                            id,
+                            name,
+                            is_default,
+                        });
                     }
-                    let id = dev.Id().map(|h| h.to_string()).unwrap_or_default();
-                    if id.is_empty() {
-                        continue;
-                    }
-                    let name = dev
-                        .Name()
-                        .map(|h| h.to_string())
-                        .unwrap_or_else(|_| "未知音频设备".to_string());
-                    let is_default = id == default_id;
-
-                    list.push(AudioDeviceInfo {
-                        id,
-                        name,
-                        is_default,
-                    });
                 }
-            }
-            Ok(list)
+                Ok(list)
+            })
+            .await
+            .map_err(|e| format!("枚举音频设备线程异常: {e:?}"))?
         }
         #[cfg(not(windows))]
         {
@@ -150,22 +152,29 @@ impl DeviceManager {
     pub async fn is_device_online(device_id: &str) -> bool {
         #[cfg(windows)]
         {
-            let trimmed = device_id.trim();
+            let trimmed = device_id.trim().to_string();
             if trimmed.is_empty() {
                 return false;
             }
-            let h_id = windows::core::HSTRING::from(trimmed);
-            if let Ok(op) = DeviceInformation::CreateFromIdAsync(&h_id) {
-                if let Ok(info) = op.get() {
-                    if !info.IsEnabled().unwrap_or(false) {
-                        return false;
+            let id_for_check = trimmed.clone();
+            let enabled = tokio::task::spawn_blocking(move || {
+                let h_id = windows::core::HSTRING::from(id_for_check.as_str());
+                if let Ok(op) = DeviceInformation::CreateFromIdAsync(&h_id) {
+                    if let Ok(info) = op.get() {
+                        return info.IsEnabled().unwrap_or(false);
                     }
-                } else {
                     return false;
                 }
+                true
+            })
+            .await
+            .unwrap_or(false);
+
+            if !enabled {
+                return false;
             }
             if let Ok(list) = Self::list_output_devices().await {
-                return list.iter().any(|d| d.id.eq_ignore_ascii_case(trimmed));
+                return list.iter().any(|d| d.id.eq_ignore_ascii_case(&trimmed));
             }
             false
         }
@@ -185,11 +194,17 @@ impl DeviceManager {
         {
             match device_id {
                 Some(id) if !id.is_empty() => {
-                    let h_id = windows::core::HSTRING::from(id.as_str());
-                    let async_op = DeviceInformation::CreateFromIdAsync(&h_id)
-                        .map_err(|e| format!("获取设备句柄失败: {e:?}"))?;
+                    let id_clone = id.clone();
+                    let dev_res = tokio::task::spawn_blocking(move || {
+                        let h_id = windows::core::HSTRING::from(id_clone.as_str());
+                        let async_op = DeviceInformation::CreateFromIdAsync(&h_id)
+                            .map_err(|e| format!("获取设备句柄失败: {e:?}"))?;
+                        async_op.get().map_err(|e| format!("{e:?}"))
+                    })
+                    .await
+                    .map_err(|e| format!("查询音频设备线程异常: {e:?}"))?;
 
-                    match async_op.get() {
+                    match dev_res {
                         Ok(dev_info) => {
                             player
                                 .SetAudioDevice(&dev_info)
@@ -198,7 +213,7 @@ impl DeviceManager {
                         }
                         Err(e) => {
                             log_warn(&format!(
-                                "指定音频设备无效或已拔出，自动回退系统默认设备: {e:?}"
+                                "指定音频设备无效或已拔出，自动回退系统默认设备: {e}"
                             ));
                             player
                                 .SetAudioDevice(None)

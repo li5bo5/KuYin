@@ -167,9 +167,6 @@ watch(
   () => {
     displayIndex.value = 0;
     clearLineTimer();
-    if (playerStore.showLyrics && playerStore.currentTrack) {
-      playerStore.loadLyricForTrack(playerStore.currentTrack, true);
-    }
   }
 );
 

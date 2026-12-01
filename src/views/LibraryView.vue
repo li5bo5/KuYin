@@ -125,10 +125,19 @@ const PAGE_SIZE = 20;
 const appStore = useAppStore();
 const playerStore = usePlayerStore();
 
-const userPlaylists = ref<UserPlaylistCard[]>([]);
+const userPlaylists = computed<UserPlaylistCard[]>(() =>
+  appStore.userPlaylists.map((item) => ({
+    listid: item.listid,
+    globalId: item.globalId || item.listCreateGid || '',
+    name: item.name,
+    count: item.count,
+    pic: formatSafeCover(item.pic, 240),
+    isDefaultLike: !!item.isDefaultLike,
+  }))
+);
 const plPage = ref(1);
 const brokenPlCovers = reactive<Record<number, boolean>>({});
-const listLoading = ref(false);
+const listLoading = computed(() => appStore.userPlaylistsLoading);
 
 const showCreateBox = ref(false);
 const newPlaylistName = ref('');
@@ -144,30 +153,9 @@ const pagedUserPlaylists = computed(() => {
 
 async function loadUserPlaylists() {
   if (!appStore.authProfile.is_logged_in) {
-    userPlaylists.value = [];
     return;
   }
-  listLoading.value = true;
-  try {
-    const res = await invoke<any>('get_user_playlists', { page: 1, pagesize: 50 });
-    const rawInfo = res?.data?.info || [];
-    userPlaylists.value = rawInfo
-      .map((item: any) => ({
-        listid: Number(item.listid || 0),
-        globalId: String(item.list_create_gid || item.global_collection_id || ''),
-        name: String(item.name || '我的歌单'),
-        count: Number(item.count || 0),
-        pic: formatSafeCover(item.pic || item.union_cover, 240),
-        isDefaultLike:
-          String(item.name || '').includes('我喜欢') || Number(item.sort) === 1,
-      }))
-      .filter((p: UserPlaylistCard) => p.listid > 0);
-    appStore.loadUserPlaylists();
-  } catch (err) {
-    console.warn('同步用户歌单失败:', err);
-  } finally {
-    listLoading.value = false;
-  }
+  await appStore.loadUserPlaylists();
 }
 
 async function handleCreatePlaylist() {
@@ -215,25 +203,14 @@ function openUserPlaylist(pl: UserPlaylistCard) {
 watch(
   () => appStore.activePlaylist,
   (val, oldVal) => {
-    if (!val && oldVal && appStore.authProfile.is_logged_in) {
+    if (!val && oldVal?.isUserList && appStore.authProfile.is_logged_in) {
       loadUserPlaylists();
-    }
-  }
-);
-
-watch(
-  () => appStore.authProfile.is_logged_in,
-  (logged) => {
-    if (logged) {
-      loadUserPlaylists();
-    } else {
-      userPlaylists.value = [];
     }
   }
 );
 
 onMounted(() => {
-  if (appStore.authProfile.is_logged_in) {
+  if (appStore.authProfile.is_logged_in && appStore.userPlaylists.length === 0) {
     loadUserPlaylists();
   }
 });

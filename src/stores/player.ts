@@ -16,6 +16,20 @@ export interface Track {
 
 export type PlaybackMode = 'sequence' | 'loop' | 'single' | 'shuffle';
 
+export interface FmStyleItem {
+  id: string;
+  name: string;
+  category: string;
+}
+
+export interface FmConfigPayload {
+  fixed_styles: FmStyleItem[];
+  slot4_style: FmStyleItem;
+  more_styles: FmStyleItem[];
+  selected_style_id: string;
+  preview_track: Track | null;
+}
+
 export interface PlayerSnapshot {
   current_track: Track | null;
   is_playing: boolean;
@@ -27,6 +41,9 @@ export interface PlayerSnapshot {
   quality: string;
   queue_count: number;
   current_index: number | null;
+  fm_active: boolean;
+  fm_style_id: string;
+  fm_style_name: string;
 }
 
 let visibilityHandler: (() => void) | null = null;
@@ -46,6 +63,9 @@ export const usePlayerStore = defineStore('player', {
       quality: '320',
       queue_count: 0,
       current_index: null,
+      fm_active: false,
+      fm_style_id: 'normal',
+      fm_style_name: '红心Radio',
     } as PlayerSnapshot,
     snapshotUpdatedAt: 0,
     queueTracks: [] as Track[],
@@ -69,6 +89,9 @@ export const usePlayerStore = defineStore('player', {
     quality: (state) => state.snapshot.quality || '320',
     queueCount: (state) => state.snapshot.queue_count,
     currentIndex: (state) => state.snapshot.current_index,
+    fmActive: (state) => state.snapshot.fm_active,
+    fmStyleId: (state) => state.snapshot.fm_style_id || 'normal',
+    fmStyleName: (state) => state.snapshot.fm_style_name || '红心Radio',
     // 强制缩略图保护：将酷狗 {size} 替换为 100
     safeCoverUrl: (state) => {
       return formatSafeCover(state.snapshot.current_track?.cover_url, 100);
@@ -86,13 +109,6 @@ export const usePlayerStore = defineStore('player', {
         }
       }
       return idx;
-    },
-    currentLyricText(): string {
-      const idx = this.currentLyricIndex;
-      if (idx >= 0 && idx < this.lyricLines.length) {
-        return this.lyricLines[idx].text;
-      }
-      return '';
     },
   },
 
@@ -361,6 +377,27 @@ export const usePlayerStore = defineStore('player', {
       this.showQueue = !this.showQueue;
       if (this.showQueue) {
         await this.refreshQueue();
+      }
+    },
+
+    async startOrToggleFm() {
+      try {
+        await invoke('start_or_toggle_fm');
+        await this.fetchSnapshot();
+        if (this.showQueue) await this.refreshQueue();
+      } catch (err: any) {
+        this.showToast(String(err));
+      }
+    },
+
+    async fmDislikeNext() {
+      try {
+        await invoke('fm_dislike_next');
+        await this.fetchSnapshot();
+        if (this.showQueue) await this.refreshQueue();
+        this.showToast('已标记不喜欢并为你切换下一首');
+      } catch (err: any) {
+        this.showToast(String(err));
       }
     },
   },

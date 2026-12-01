@@ -268,10 +268,32 @@ withDefaults(
       <path d="M12 3a12 12 0 0 0 8.5 3a12 12 0 0 1 -8.5 15a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3" />
     </template>
 
-    <!-- 退出登录 (logout) -->
-    <template v-else-if="name === 'logout'">
-      <path d="M14 8v-2a2 2 0 0 0 -2 -2h-7a2 2 0 0 0 -2 2v12a2 2 0 0 0 2 2h7a2 2 0 0 0 2 -2v-2" />
-      <path d="M7 12h14l-3 -3m0 6l3 -3" />
+    <!-- 潮流火焰 (flame) -->
+    <template v-else-if="name === 'flame'">
+      <path d="M12 12c2 -2.96 0 -7 -1 -8c0 3.038 -1.773 4.741 -3 6c-1.226 1.26 -2 3.24 -2 5a6 6 0 1 0 12 0c0 -1.532 -1.056 -3.94 -2 -5c-1.786 3 -2.791 3 -4 2z" />
+    </template>
+
+    <!-- 宝藏宝石 (gem) -->
+    <template v-else-if="name === 'gem'">
+      <path d="M6 5h12l3 5l-8.5 9.5a.7 .7 0 0 1 -1 0l-8.5 -9.5l3 -5" />
+      <path d="M10 12l-2 -2.2l.6 -1" />
+    </template>
+
+    <!-- 盲盒骰子 (dice) -->
+    <template v-else-if="name === 'dice'">
+      <rect x="4" y="4" width="16" height="16" rx="2" />
+      <circle cx="9.5" cy="9.5" r=".6" fill="currentColor" />
+      <circle cx="14.5" cy="9.5" r=".6" fill="currentColor" />
+      <circle cx="9.5" cy="14.5" r=".6" fill="currentColor" />
+      <circle cx="14.5" cy="14.5" r=".6" fill="currentColor" />
+      <circle cx="12" cy="12" r=".6" fill="currentColor" />
+    </template>
+
+    <!-- 耳机 / 免费听 (headphones) -->
+    <template v-else-if="name === 'headphones'">
+      <rect x="4" y="13" width="5" height="7" rx="2" />
+      <rect x="15" y="13" width="5" height="7" rx="2" />
+      <path d="M4 15v-3a8 8 0 0 1 16 0v3" />
     </template>
 
     <!-- 扬声器输出设备 (speaker) -->

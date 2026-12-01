@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{mpsc::UnboundedSender, Mutex};
@@ -32,16 +32,25 @@ pub struct WindowsPlaybackEngine {
     #[cfg(windows)]
     player: MediaPlayer,
     current_volume: Arc<Mutex<f64>>,
-    is_fading: Arc<AtomicBool>,
-    is_loading_source: Arc<AtomicBool>,
+    fade_generation: Arc<AtomicU64>,
+    load_generation: Arc<AtomicU64>,
+    active_load_gen: Arc<AtomicU64>,
     load_failed_msg: Arc<StdMutex<Option<String>>>,
 }
 
-struct LoadingFlagGuard<'a>(&'a AtomicBool);
+struct LoadingFlagGuard<'a> {
+    active_load_gen: &'a AtomicU64,
+    my_gen: u64,
+}
 
 impl Drop for LoadingFlagGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        let _ = self.active_load_gen.compare_exchange(
+            self.my_gen,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
     }
 }
 
@@ -65,8 +74,9 @@ impl WindowsPlaybackEngine {
             Ok(Self {
                 player,
                 current_volume: Arc::new(Mutex::new(1.0)),
-                is_fading: Arc::new(AtomicBool::new(false)),
-                is_loading_source: Arc::new(AtomicBool::new(false)),
+                fade_generation: Arc::new(AtomicU64::new(0)),
+                load_generation: Arc::new(AtomicU64::new(0)),
+                active_load_gen: Arc::new(AtomicU64::new(0)),
                 load_failed_msg: Arc::new(StdMutex::new(None)),
             })
         }
@@ -96,7 +106,7 @@ impl WindowsPlaybackEngine {
                 .map_err(|e| format!("绑定 MediaEnded 事件失败: {e:?}"))?;
 
             let tx_failed = tx;
-            let loading_flag = Arc::clone(&self.is_loading_source);
+            let active_gen = Arc::clone(&self.active_load_gen);
             let failed_slot = Arc::clone(&self.load_failed_msg);
             self.player
                 .MediaFailed(
@@ -107,7 +117,7 @@ impl WindowsPlaybackEngine {
                                 .and_then(|a| a.ErrorMessage().ok())
                                 .map(|h| h.to_string())
                                 .unwrap_or_else(|| "音频流加载或解码失败".to_string());
-                            if loading_flag.load(Ordering::SeqCst) {
+                            if active_gen.load(Ordering::SeqCst) != 0 {
                                 if let Ok(mut slot) = failed_slot.lock() {
                                     *slot = Some(msg);
                                 }
@@ -141,8 +151,12 @@ impl WindowsPlaybackEngine {
             if let Ok(mut slot) = self.load_failed_msg.lock() {
                 *slot = None;
             }
-            self.is_loading_source.store(true, Ordering::SeqCst);
-            let _guard = LoadingFlagGuard(&self.is_loading_source);
+            let my_gen = self.load_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            self.active_load_gen.store(my_gen, Ordering::SeqCst);
+            let _guard = LoadingFlagGuard {
+                active_load_gen: &self.active_load_gen,
+                my_gen,
+            };
 
             let win_uri = Uri::CreateUri(&HSTRING::from(url))
                 .map_err(|e| format!("创建音频流 Uri 失败: {e:?}"))?;
@@ -320,9 +334,10 @@ impl WindowsPlaybackEngine {
         *self.current_volume.lock().await
     }
 
-    /// 设定用户目标音量 (0.0 ~ 1.0)
+    /// 设定用户目标音量 (0.0 ~ 1.0)，同时打断任何进行中的旧音量渐变
     pub async fn set_volume(&self, target_volume: f64) -> Result<(), String> {
         let clamped = target_volume.clamp(0.0, 1.0);
+        self.fade_generation.fetch_add(1, Ordering::SeqCst);
         #[cfg(windows)]
         {
             self.player
@@ -334,15 +349,16 @@ impl WindowsPlaybackEngine {
         Ok(())
     }
 
-    /// 平滑音量插值（遵守 architecture.md 二.2：零重型 DSP，仅调节 MediaPlayer::SetVolume）
+    /// 抢占式平滑音量插值（遵守 architecture.md 二.2：零重型 DSP，仅调节 MediaPlayer::SetVolume）
     pub async fn ramp_raw_volume(&self, from: f64, to: f64, duration_ms: u64) {
-        if self.is_fading.swap(true, Ordering::SeqCst) {
-            return;
-        }
+        let my_fade = self.fade_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let steps = 10u64;
         let step_dur = Duration::from_millis((duration_ms / steps).max(10));
         let diff = to - from;
         for i in 1..=steps {
+            if self.fade_generation.load(Ordering::SeqCst) != my_fade {
+                return;
+            }
             let v = (from + diff * (i as f64 / steps as f64)).clamp(0.0, 1.0);
             #[cfg(windows)]
             {
@@ -350,6 +366,5 @@ impl WindowsPlaybackEngine {
             }
             tokio::time::sleep(step_dur).await;
         }
-        self.is_fading.store(false, Ordering::SeqCst);
     }
 }

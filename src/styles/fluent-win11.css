@@ -194,36 +194,7 @@ button {
   color: var(--text-tertiary);
 }
 
-/* 原生 Fluent 下拉框与全局翻页条公共样式 */
-.fluent-select {
-  appearance: none;
-  -webkit-appearance: none;
-  padding: 5px 26px 5px 10px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-card);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23808896' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 8px center;
-  color: var(--text-primary);
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  outline: none;
-  transition: all var(--duration-fast) var(--ease-fluent);
-}
-
-.fluent-select:hover {
-  background-color: var(--bg-card-hover);
-  border-color: var(--accent-color);
-}
-
-.fluent-select option {
-  background: var(--bg-popover);
-  color: var(--text-primary);
-}
-
+/* 全局翻页条公共样式 */
 .fluent-pagination {
   display: flex;
   align-items: center;

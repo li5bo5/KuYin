@@ -12,15 +12,12 @@ use tokio_util::sync::CancellationToken;
 use crate::storage::log_warn;
 
 use super::config::{calculate_mid, LITE_APPID, LITE_CLIENTVER};
-use super::crypto::{
-    sign_key, signature_android_params, signature_register_params, signature_web_params,
-};
+use super::crypto::{sign_key, signature_android_params, signature_web_params};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncryptType {
     Android,
     Web,
-    Register,
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +39,8 @@ pub struct RequestOptions<'a> {
     pub clear_default_params: bool,
     pub cancel_token: Option<CancellationToken>,
     pub use_cache: bool,
+    pub cache_key_override: Option<String>,
+    pub bypass_cache_read: bool,
 }
 
 impl<'a> RequestOptions<'a> {
@@ -58,6 +57,8 @@ impl<'a> RequestOptions<'a> {
             clear_default_params: false,
             cancel_token: None,
             use_cache: false,
+            cache_key_override: None,
+            bypass_cache_read: false,
         }
     }
 }
@@ -351,7 +352,6 @@ impl KugouClient {
             let sig = match opts.encrypt_type {
                 EncryptType::Android => signature_android_params(&params, Some(&body_str)),
                 EncryptType::Web => signature_web_params(&params, Some(&body_str)),
-                EncryptType::Register => signature_register_params(&params),
             };
             if !sig.is_empty() {
                 params.insert("signature".to_string(), sig);
@@ -465,21 +465,26 @@ impl KugouClient {
         Err(last_err)
     }
 
-    /// 发送请求并解析为 JSON（可选 50 条有界 LRU 缓存）
+    /// 发送请求并解析为 JSON（可选 50 条有界 LRU 缓存，支持稳定业务键与单键强制刷新）
     pub async fn request_json(&self, opts: RequestOptions<'_>) -> Result<Value, String> {
         let use_cache = opts.use_cache;
+        let bypass_cache_read = opts.bypass_cache_read;
         let cache_key = if use_cache {
-            let body_dbg = match &opts.body {
-                RequestBody::None => String::new(),
-                RequestBody::Json(v) => v.to_string(),
-                RequestBody::RawText(s) => s.clone(),
-            };
-            format!("{}{}:{:?}:{}", opts.base_url, opts.path, opts.params, body_dbg)
+            if let Some(ref custom_key) = opts.cache_key_override {
+                custom_key.clone()
+            } else {
+                let body_dbg = match &opts.body {
+                    RequestBody::None => String::new(),
+                    RequestBody::Json(v) => v.to_string(),
+                    RequestBody::RawText(s) => s.clone(),
+                };
+                format!("{}{}:{:?}:{}", opts.base_url, opts.path, opts.params, body_dbg)
+            }
         } else {
             String::new()
         };
 
-        if use_cache {
+        if use_cache && !bypass_cache_read {
             let mut cache = self.cache.lock().await;
             if let Some(hit) = cache.get(&cache_key) {
                 return Ok(hit.clone());

@@ -20,10 +20,9 @@ import SvgIcon from './SvgIcon.vue';
 
 const appStore = useAppStore();
 
-// 按用户需求：FM 已并入「发现」，「设置」已移至右上角用户信息右侧；全部采用 EchoMusic Tabler 矢量图标
+// 按用户需求：推荐与 FM 已统一并入「发现」，「设置」位于右上角用户信息右侧
 const navList: Array<{ tab: NavTab; label: string; icon: string }> = [
   { tab: 'discover', label: '发现', icon: 'compass' },
-  { tab: 'daily', label: '推荐', icon: 'sparkles' },
   { tab: 'rankings', label: '榜单', icon: 'trophy' },
   { tab: 'library', label: '歌单', icon: 'vinyl' },
   { tab: 'history', label: '历史', icon: 'clock' },

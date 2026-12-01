@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "kuyin"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -2209,7 +2209,6 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tokio",
  "tokio-util",
- "tracing",
  "uuid",
  "windows 0.58.0",
 ]

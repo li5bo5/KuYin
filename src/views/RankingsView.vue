@@ -323,23 +323,6 @@ onMounted(() => {
   text-overflow: ellipsis;
 }
 
-.rank-mini-pager {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding-top: 8px;
-  border-top: 1px solid var(--border-divider);
-}
-
-.mini-pg-btn {
-  padding: 3px 8px;
-}
-
-.mini-pg-text {
-  font-size: 11.5px;
-  color: var(--text-secondary);
-}
-
 .rank-songs-area {
   flex: 1;
   min-height: 0;

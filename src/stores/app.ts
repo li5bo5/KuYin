@@ -4,7 +4,6 @@ import type { Track } from './player';
 
 export type NavTab =
   | 'discover'
-  | 'daily'
   | 'rankings'
   | 'library'
   | 'search'
@@ -22,6 +21,7 @@ export interface AuthProfile {
 
 export interface UserPlaylistItem {
   listid: number;
+  globalId: string;
   name: string;
   pic: string;
   count: number;
@@ -30,12 +30,23 @@ export interface UserPlaylistItem {
   isDefaultLike?: boolean;
 }
 
+export type DetailKind =
+  | 'playlist'
+  | 'artist'
+  | 'album'
+  | 'daily'
+  | 'youth_card'
+  | 'free_listen'
+  | 'blindbox';
+
 export interface ActivePlaylistMeta {
   id: string;
   name: string;
   cover?: string;
   intro?: string;
-  kind?: 'playlist' | 'artist' | 'album';
+  kind?: DetailKind;
+  cardId?: number;
+  icon?: string;
   isUserList?: boolean;
   listid?: number;
   createUserId?: number;
@@ -60,6 +71,7 @@ export const useAppStore = defineStore('app', {
       pic: '',
     } as AuthProfile,
     userPlaylists: [] as UserPlaylistItem[],
+    userPlaylistsLoading: false,
     activePlaylist: null as ActivePlaylistMeta | null,
   }),
 
@@ -153,15 +165,17 @@ export const useAppStore = defineStore('app', {
         this.userPlaylists = [];
         return;
       }
+      this.userPlaylistsLoading = true;
       try {
         const res = await invoke<any>('get_user_playlists', { page: 1, pagesize: 50 });
         const rawArr: any[] = res?.data?.info || res?.data?.lists || [];
         this.userPlaylists = rawArr
-          .filter((item) => item && item.listid)
+          .filter((item) => item && Number(item.listid) > 0)
           .map((item) => ({
             listid: Number(item.listid),
+            globalId: String(item.list_create_gid || item.global_collection_id || ''),
             name: String(item.name || '我的歌单'),
-            pic: String(item.pic || item.cover || ''),
+            pic: String(item.pic || item.union_cover || item.cover || ''),
             count: Number(item.count || 0),
             listCreateUserid: item.list_create_userid ? Number(item.list_create_userid) : undefined,
             listCreateGid: item.list_create_gid ? String(item.list_create_gid) : undefined,
@@ -170,6 +184,8 @@ export const useAppStore = defineStore('app', {
           }));
       } catch (err) {
         console.warn('加载用户云歌单列表失败:', err);
+      } finally {
+        this.userPlaylistsLoading = false;
       }
     },
 

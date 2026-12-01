@@ -100,16 +100,7 @@ pub fn signature_web_params(params: &BTreeMap<String, String>, body_str: Option<
     md5_hex(payload.as_bytes())
 }
 
-/// 3. 注册类接口专用签名：`signatureRegisterParams`
-pub fn signature_register_params(params: &BTreeMap<String, String>) -> String {
-    let mut values: Vec<String> = params.values().cloned().collect();
-    values.sort();
-    let sorted_values = values.concat();
-    let payload = format!("1014{sorted_values}1014");
-    md5_hex(payload.as_bytes())
-}
-
-/// 4. 音源换链密钥签名：`signKey` = `MD5(hash + salt + appid + mid + userid)`
+/// 3. 音源换链密钥签名：`signKey` = `MD5(hash + salt + appid + mid + userid)`
 pub fn sign_key(hash: &str, mid: &str, userid: &str, appid: &str) -> String {
     let uid = if userid.is_empty() { "0" } else { userid };
     let salt = "185672dd44712f60bb1736df5a377e82";

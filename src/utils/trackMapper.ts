@@ -139,7 +139,12 @@ export function extractTracksFromResponse(res: any): Track[] {
   } else if (Array.isArray(data?.songlist)) {
     candidates = data.songlist;
   } else if (Array.isArray(data?.lists)) {
-    candidates = data.lists;
+    // 兼容历史日推等返回 data.lists: [{ history_name, date, song_list: [...] }] 的嵌套结构
+    if (data.lists.length > 0 && Array.isArray(data.lists[0]?.song_list)) {
+      candidates = data.lists[0].song_list;
+    } else {
+      candidates = data.lists;
+    }
   } else if (Array.isArray(data?.songs)) {
     candidates = data.songs;
   } else if (Array.isArray(data?.info)) {

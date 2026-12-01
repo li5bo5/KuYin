@@ -42,7 +42,7 @@
     </div>
 
     <div v-else-if="historySongs.length === 0" class="empty-state">
-      <p>暂无播放历史，去「发现」或「推荐」听听好歌吧</p>
+      <p>暂无播放历史，去「发现」或「榜单」听听好歌吧</p>
     </div>
 
     <!-- 超过 20 首由 VirtualSongList 自动启用每页 20 首翻页 -->

@@ -1,5 +1,5 @@
 use rusqlite::{params, Connection};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 use super::logger::log_info;
@@ -15,7 +15,6 @@ pub struct SavedPlaybackSnapshot {
 
 pub struct Database {
     conn: Mutex<Connection>,
-    db_path: PathBuf,
 }
 
 impl Database {
@@ -98,13 +97,7 @@ impl Database {
 
         Ok(Self {
             conn: Mutex::new(conn),
-            db_path: path_buf,
         })
-    }
-
-    #[allow(dead_code)]
-    pub fn get_db_path(&self) -> &Path {
-        &self.db_path
     }
 
     pub fn get_setting(&self, key: &str) -> Option<String> {

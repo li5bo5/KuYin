@@ -22,13 +22,13 @@
             @error="heroCoverErr = true"
           />
           <div v-else class="hero-placeholder">
-            <SvgIcon name="vinyl" :size="32" />
+            <SvgIcon :name="appStore.activePlaylist.icon || 'vinyl'" :size="32" />
           </div>
         </div>
         <div class="hero-meta">
           <h2 class="hero-name">{{ appStore.activePlaylist.name }}</h2>
           <p class="hero-desc">
-            {{ appStore.activePlaylist.intro || `本页 ${filteredSongs.length} 首曲目` }}
+            {{ activeDynamicDesc || appStore.activePlaylist.intro || `本页 ${filteredSongs.length} 首曲目` }}
           </p>
           <div class="hero-actions">
             <button
@@ -50,6 +50,16 @@
             </button>
 
             <button
+              v-if="showRecommendRefreshBtn"
+              class="fluent-btn"
+              :disabled="detailLoading"
+              @click="refreshRecommendDetail"
+            >
+              <SvgIcon name="refresh" :size="14" />
+              {{ appStore.activePlaylist.kind === 'blindbox' ? '换批盲盒' : '刷新列表' }}
+            </button>
+
+            <button
               v-if="canCollectExternalPlaylist"
               class="fluent-btn"
               @click="handleCollectExternal"
@@ -59,6 +69,7 @@
             </button>
 
             <input
+              v-if="!isRecommendDetail"
               v-model="filterText"
               class="fluent-input filter-input"
               placeholder="快速筛选歌名/歌手..."
@@ -67,13 +78,53 @@
         </div>
       </div>
 
+      <!-- 每日推荐历史日期切换栏 -->
+      <div
+        v-if="appStore.activePlaylist.kind === 'daily' && dailyHistoryList.length > 0"
+        class="blindbox-tag-bar"
+      >
+        <button
+          :class="['blindbox-pill', { active: activeDailyHistoryKey === 'today' }]"
+          :disabled="detailLoading"
+          @click="selectDailyToday"
+        >
+          今日推荐
+        </button>
+        <button
+          v-for="item in dailyHistoryList"
+          :key="item.key"
+          :class="['blindbox-pill', { active: activeDailyHistoryKey === item.key }]"
+          :disabled="detailLoading"
+          :title="item.title"
+          @click="selectDailyHistory(item)"
+        >
+          {{ item.label }}
+        </button>
+      </div>
+
+      <!-- 曲风盲盒专属标签栏 -->
+      <div
+        v-if="appStore.activePlaylist.kind === 'blindbox' && blindboxTags.length > 0"
+        class="blindbox-tag-bar"
+      >
+        <button
+          v-for="tag in blindboxTags"
+          :key="tag.id"
+          :class="['blindbox-pill', { active: activeBlindboxTagId === tag.id }]"
+          :disabled="detailLoading"
+          @click="selectBlindboxTag(tag)"
+        >
+          {{ tag.name }}
+        </button>
+      </div>
+
       <div v-if="detailLoading" class="loading-state">正在加载曲目列表...</div>
       <div v-else-if="filteredSongs.length === 0" class="loading-state">暂无匹配曲目</div>
       <div v-else class="list-wrapper">
         <VirtualSongList
-          v-if="isUserCloudDetail"
+          v-if="isLocalPagedDetail"
           :songs="filteredSongs"
-          :removable-list-id="appStore.activePlaylist.listid"
+          :removable-list-id="isUserCloudDetail ? appStore.activePlaylist.listid : undefined"
           @song-removed="handleSongRemoved"
         />
         <VirtualSongList
@@ -103,6 +154,22 @@ const PAGE_SIZE = 20;
 const appStore = useAppStore();
 const playerStore = usePlayerStore();
 
+interface BlindboxTag {
+  id: string;
+  name: string;
+  desc: string;
+  previewSongs: Track[];
+}
+
+interface DailyHistoryItem {
+  key: string;
+  historyName: string;
+  date: string;
+  label: string;
+  title: string;
+  previewSongs: Track[];
+}
+
 const playlistSongs = ref<Track[]>([]);
 const detailPage = ref(1);
 const detailTotal = ref(0);
@@ -112,6 +179,11 @@ const detailLoading = ref(false);
 const playAllLoading = ref(false);
 const addQueueLoading = ref(false);
 const heroCoverErr = ref(false);
+const blindboxTags = ref<BlindboxTag[]>([]);
+const activeBlindboxTagId = ref('');
+const todayDailySongs = ref<Track[]>([]);
+const dailyHistoryList = ref<DailyHistoryItem[]>([]);
+const activeDailyHistoryKey = ref('today');
 
 const safeHeroCover = computed(() =>
   formatSafeCover(appStore.activePlaylist?.cover, 240)
@@ -120,6 +192,32 @@ const safeHeroCover = computed(() =>
 const isUserCloudDetail = computed(
   () => !!(appStore.activePlaylist?.isUserList && appStore.activePlaylist?.listid)
 );
+
+const isRecommendDetail = computed(() => {
+  const k = appStore.activePlaylist?.kind;
+  return k === 'daily' || k === 'youth_card' || k === 'free_listen' || k === 'blindbox';
+});
+
+const showRecommendRefreshBtn = computed(() => {
+  const k = appStore.activePlaylist?.kind;
+  return k === 'youth_card' || k === 'free_listen' || k === 'blindbox';
+});
+
+const isLocalPagedDetail = computed(
+  () => isUserCloudDetail.value || isRecommendDetail.value
+);
+
+const activeDynamicDesc = computed(() => {
+  if (appStore.activePlaylist?.kind === 'blindbox') {
+    const found = blindboxTags.value.find((t) => t.id === activeBlindboxTagId.value);
+    return found?.desc || '';
+  }
+  if (appStore.activePlaylist?.kind === 'daily' && activeDailyHistoryKey.value !== 'today') {
+    const found = dailyHistoryList.value.find((d) => d.key === activeDailyHistoryKey.value);
+    return found?.title || '';
+  }
+  return '';
+});
 
 const canCollectExternalPlaylist = computed(() => {
   const meta = appStore.activePlaylist;
@@ -189,13 +287,150 @@ async function handleCollectExternal() {
   }
 }
 
-async function loadActivePlaylistTracks() {
+async function loadBlindboxTagSongs(tag: BlindboxTag, forceRefresh = false) {
+  activeBlindboxTagId.value = tag.id;
+  detailLoading.value = true;
+  try {
+    const res = await invoke<any>('get_youth_card_recommend', {
+      cardId: 3103,
+      tagid: tag.id,
+      pagesize: 30,
+      refresh: forceRefresh,
+    });
+    const list = extractTracksFromResponse(res);
+    playlistSongs.value = list.length > 0 ? list : tag.previewSongs;
+  } catch {
+    playlistSongs.value = tag.previewSongs;
+  } finally {
+    detailLoading.value = false;
+  }
+}
+
+function selectBlindboxTag(tag: BlindboxTag) {
+  if (activeBlindboxTagId.value === tag.id) return;
+  loadBlindboxTagSongs(tag, false);
+}
+
+function formatHistoryDateLabel(rawDate: string, fallbackTitle: string): string {
+  const clean = rawDate.replace(/\D/g, '');
+  if (clean.length === 8) {
+    return `${clean.slice(4, 6)}-${clean.slice(6, 8)}`;
+  }
+  return fallbackTitle.slice(0, 10) || rawDate;
+}
+
+function selectDailyToday() {
+  if (activeDailyHistoryKey.value === 'today') return;
+  activeDailyHistoryKey.value = 'today';
+  playlistSongs.value = todayDailySongs.value;
+}
+
+async function selectDailyHistory(item: DailyHistoryItem) {
+  if (activeDailyHistoryKey.value === item.key) return;
+  activeDailyHistoryKey.value = item.key;
+  detailLoading.value = true;
+  try {
+    const res = await invoke<any>('get_daily_history', {
+      mode: 'song',
+      historyName: item.historyName,
+      date: item.date,
+    });
+    const list = extractTracksFromResponse(res);
+    playlistSongs.value = list.length > 0 ? list : item.previewSongs;
+  } catch {
+    playlistSongs.value = item.previewSongs;
+  } finally {
+    detailLoading.value = false;
+  }
+}
+
+function refreshRecommendDetail() {
+  loadActivePlaylistTracks(true);
+}
+
+async function loadActivePlaylistTracks(forceRefresh = false) {
   const meta = appStore.activePlaylist;
   if (!meta) return;
   detailLoading.value = true;
   heroCoverErr.value = false;
   try {
-    if (meta.isUserList && meta.listid) {
+    if (meta.kind === 'daily') {
+      const [todayRes, historyRes] = await Promise.allSettled([
+        invoke<any>('get_daily_recommend', { refresh: forceRefresh }),
+        invoke<any>('get_daily_history', { mode: 'list', historyName: null, date: null }),
+      ]);
+      const todayTracks =
+        todayRes.status === 'fulfilled' ? extractTracksFromResponse(todayRes.value) : [];
+      todayDailySongs.value = todayTracks;
+      playlistSongs.value = todayTracks;
+      activeDailyHistoryKey.value = 'today';
+
+      if (historyRes.status === 'fulfilled') {
+        const rawLists: any[] = historyRes.value?.data?.lists || [];
+        dailyHistoryList.value = rawLists
+          .map((item: any) => {
+            const historyName = String(item?.history_name || '');
+            const date = String(item?.date || '');
+            const title = String(item?.history_title || `${date} 推荐歌单`);
+            return {
+              key: `${historyName}-${date}`,
+              historyName,
+              date,
+              label: formatHistoryDateLabel(date, title),
+              title,
+              previewSongs: extractTracksFromResponse({
+                data: { song_list: item?.song_list || [] },
+              }),
+            };
+          })
+          .filter((item) => !!item.historyName && !!item.date);
+      } else {
+        dailyHistoryList.value = [];
+      }
+
+      detailTotal.value = 0;
+      detailHasMore.value = false;
+    } else if (meta.kind === 'free_listen') {
+      const res = await invoke<any>('get_free_listen_songs', { refresh: forceRefresh });
+      playlistSongs.value = extractTracksFromResponse(res);
+      detailTotal.value = 0;
+      detailHasMore.value = false;
+    } else if (meta.kind === 'youth_card' && meta.cardId) {
+      const res = await invoke<any>('get_youth_card_recommend', {
+        cardId: meta.cardId,
+        tagid: null,
+        pagesize: 30,
+        refresh: forceRefresh,
+      });
+      playlistSongs.value = extractTracksFromResponse(res);
+      detailTotal.value = 0;
+      detailHasMore.value = false;
+    } else if (meta.kind === 'blindbox') {
+      const res = await invoke<any>('get_youth_card_recommend', {
+        cardId: 3103,
+        tagid: null,
+        pagesize: 30,
+        refresh: forceRefresh,
+      });
+      const rawTags: any[] = res?.data?.tag_list || [];
+      const mappedTags: BlindboxTag[] = rawTags
+        .map((t: any) => ({
+          id: String(t.label_id || ''),
+          name: String(t.label_name || '盲盒曲风'),
+          desc: String(t.label_desc || ''),
+          previewSongs: extractTracksFromResponse({ data: { song_list: t.song_list || [] } }),
+        }))
+        .filter((t) => !!t.id);
+      blindboxTags.value = mappedTags;
+      detailTotal.value = 0;
+      detailHasMore.value = false;
+      if (mappedTags.length > 0) {
+        await loadBlindboxTagSongs(mappedTags[0], forceRefresh);
+        return;
+      } else {
+        playlistSongs.value = extractTracksFromResponse(res);
+      }
+    } else if (meta.isUserList && meta.listid) {
       const res = await invoke<any>('get_user_playlist_tracks', {
         listid: meta.listid,
         page: 1,
@@ -264,7 +499,7 @@ async function resolveAllCurrentTracks(): Promise<Track[]> {
 
   if (
     filterText.value.trim() ||
-    meta.isUserList ||
+    isLocalPagedDetail.value ||
     (!detailHasMore.value && detailPage.value === 1)
   ) {
     return filteredSongs.value;
@@ -343,6 +578,11 @@ watch(
       detailPage.value = 1;
       detailTotal.value = 0;
       filterText.value = '';
+      blindboxTags.value = [];
+      activeBlindboxTagId.value = '';
+      todayDailySongs.value = [];
+      dailyHistoryList.value = [];
+      activeDailyHistoryKey.value = 'today';
       loadActivePlaylistTracks();
     }
   },
@@ -406,7 +646,38 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--text-tertiary);
+  color: var(--accent-color);
+}
+
+.blindbox-tag-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.blindbox-pill {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--radius-full);
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
+  transition: all var(--duration-fast);
+}
+
+.blindbox-pill:hover:not(:disabled) {
+  background: var(--bg-card-hover);
+  color: var(--text-primary);
+}
+
+.blindbox-pill.active {
+  background: var(--accent-color);
+  color: var(--accent-text);
+  border-color: transparent;
+  font-weight: 600;
 }
 
 .hero-meta {

@@ -10,7 +10,7 @@ mod storage;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
@@ -18,12 +18,36 @@ use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 use audio::{AudioDeviceInfo, DeviceManager, WindowsPlaybackEngine};
 use kugou::KugouClient;
 use platform::{ShortcutConfig, ShortcutManager, TrayManager, WindowManager};
-use player::{PlaybackCoordinator, PlaybackMode, PlayerSnapshot, Track};
+use player::{FmConfigPayload, PlaybackCoordinator, PlaybackMode, PlayerSnapshot, Track};
 use storage::{get_log_dir, init_logger, log_info, log_warn, BackupManager, Database};
 
 /// 控制进程是否允许真正退出的全局原子门禁（防止关闭窗口销毁 WebView2 时误退出后台宿主）
 pub static ALLOW_APP_EXIT: AtomicBool = AtomicBool::new(false);
 static WINDOW_MINIMIZED_FLAG: AtomicBool = AtomicBool::new(false);
+
+/// 解析当前应应用的深浅色状态（支持跟随 Windows 系统主题同步至托盘菜单与 Mica 材质）
+pub fn resolve_is_dark(db: &Database) -> bool {
+    match db.get_setting("theme").as_deref() {
+        Some("dark") => true,
+        Some("light") => false,
+        Some("system") => db.get_setting("theme_resolved_dark").as_deref() == Some("1"),
+        _ => false,
+    }
+}
+
+/// 统一应用退出清理流程：保存窗口坐标、落盘快照、回收 WAL 日志并清理过期临时缓存
+pub async fn graceful_exit_app(app: AppHandle) {
+    let state = app.state::<AppState>();
+    if let Some(win) = app.get_webview_window("main") {
+        WindowManager::save_window_bounds(&win, &state.db);
+    }
+    state.coordinator.persist_snapshot_now().await;
+    state.db.checkpoint_wal();
+    let dir = state.storage_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || purge_webview_temp_cache(&dir, 3 * 86_400)).await;
+    ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
+    app.exit(0);
+}
 
 pub struct AppState {
     pub coordinator: Arc<PlaybackCoordinator>,
@@ -46,6 +70,7 @@ pub struct AppSettingsPayload {
     pub theme: String,
     pub close_behavior: String,
     pub selected_device_id: String,
+    pub auto_pause_on_other_audio: bool,
     pub storage_dir: String,
     pub shortcuts: ShortcutConfig,
 }
@@ -384,8 +409,61 @@ async fn get_vip_detail(state: State<'_, AppState>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn get_daily_recommend(state: State<'_, AppState>) -> Result<Value, String> {
-    state.kugou.get_daily_recommend().await
+async fn get_daily_recommend(
+    refresh: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    state
+        .kugou
+        .get_daily_recommend(refresh.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+async fn get_daily_history(
+    mode: Option<String>,
+    history_name: Option<String>,
+    date: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    state
+        .kugou
+        .get_daily_history(
+            mode.as_deref().unwrap_or("list"),
+            history_name.as_deref(),
+            date.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn get_youth_card_recommend(
+    card_id: u32,
+    tagid: Option<String>,
+    pagesize: Option<u32>,
+    refresh: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    state
+        .kugou
+        .get_youth_card_recommend(
+            card_id,
+            tagid.as_deref(),
+            pagesize.unwrap_or(30),
+            refresh.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn get_free_listen_songs(
+    refresh: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    state
+        .kugou
+        .get_free_listen_songs(refresh.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -511,8 +589,38 @@ async fn get_album_songs(
 }
 
 #[tauri::command]
-async fn get_personal_fm(state: State<'_, AppState>) -> Result<Value, String> {
-    state.kugou.get_personal_fm().await
+async fn get_fm_config(
+    include_preview: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<FmConfigPayload, String> {
+    Ok(state
+        .coordinator
+        .get_fm_config(include_preview.unwrap_or(true))
+        .await)
+}
+
+#[tauri::command]
+async fn select_fm_style(
+    style_id: String,
+    style_name: String,
+    from_more: bool,
+    auto_play: bool,
+    state: State<'_, AppState>,
+) -> Result<FmConfigPayload, String> {
+    state
+        .coordinator
+        .select_fm_style(style_id, style_name, from_more, auto_play)
+        .await
+}
+
+#[tauri::command]
+async fn start_or_toggle_fm(state: State<'_, AppState>) -> Result<(), String> {
+    state.coordinator.start_or_toggle_fm().await
+}
+
+#[tauri::command]
+async fn fm_dislike_next(state: State<'_, AppState>) -> Result<(), String> {
+    state.coordinator.fm_dislike_next().await
 }
 
 #[tauri::command]
@@ -601,6 +709,9 @@ async fn set_theme(
     };
     state.db.set_setting("theme", normalized)?;
     let is_dark = resolved_dark.unwrap_or(normalized == "dark");
+    let _ = state
+        .db
+        .set_setting("theme_resolved_dark", if is_dark { "1" } else { "0" });
     if let Some(win) = app.get_webview_window("main") {
         WindowManager::apply_win11_mica(&win, is_dark);
     }
@@ -621,6 +732,11 @@ async fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettingsPaylo
         .db
         .get_setting("audio_device_id")
         .unwrap_or_default();
+    let auto_pause_on_other_audio = state
+        .db
+        .get_setting("auto_pause_on_other_audio")
+        .map(|v| v != "0")
+        .unwrap_or(true);
     let storage_dir = state.storage_dir.display().to_string();
     let shortcuts = ShortcutManager::load_config(&state.db);
 
@@ -628,9 +744,18 @@ async fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettingsPaylo
         theme,
         close_behavior,
         selected_device_id,
+        auto_pause_on_other_audio,
         storage_dir,
         shortcuts,
     })
+}
+
+#[tauri::command]
+async fn set_auto_pause_on_other_audio(
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.coordinator.set_auto_pause_on_other_audio(enabled)
 }
 
 #[tauri::command]
@@ -649,23 +774,14 @@ async fn close_main_window(app: AppHandle, state: State<'_, AppState>) -> Result
         .get_setting("close_behavior")
         .unwrap_or_else(|| "tray".to_string());
 
-    if let Some(win) = app.get_webview_window("main") {
+    if close_behavior == "exit" {
+        graceful_exit_app(app).await;
+    } else if let Some(win) = app.get_webview_window("main") {
         WindowManager::save_window_bounds(&win, &state.db);
-        if close_behavior == "exit" {
-            state.coordinator.persist_snapshot_now().await;
-            ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
-            app.exit(0);
-        } else {
-            log_info("触发第 2 级托盘休眠：执行 window.destroy() 彻底销毁 WebView2 进程组");
-            let _ = win.destroy();
-        }
+        log_info("触发第 2 级托盘休眠：执行 window.destroy() 彻底销毁 WebView2 进程组");
+        let _ = win.destroy();
     }
     Ok(())
-}
-
-#[tauri::command]
-async fn get_storage_dir(state: State<'_, AppState>) -> Result<String, String> {
-    Ok(state.storage_dir.display().to_string())
 }
 
 #[tauri::command]
@@ -721,8 +837,9 @@ async fn set_storage_dir(new_dir: String, state: State<'_, AppState>) -> Result<
     std::fs::create_dir_all(&target_dir)
         .map_err(|e| format!("创建目标缓存目录失败: {e:?}"))?;
 
-    // 先将最新播放快照写入当前数据库，随后迁移至新目录
+    // 先将最新播放快照写入当前数据库并合并 WAL，随后再安全迁移至新目录
     state.coordinator.persist_snapshot_now().await;
+    state.db.checkpoint_wal();
 
     let current_db = state.storage_dir.join("kuyin.db");
     let target_db = target_dir.join("kuyin.db");
@@ -757,6 +874,7 @@ async fn open_storage_folder(state: State<'_, AppState>) -> Result<String, Strin
 #[tauri::command]
 async fn backup_database_now(state: State<'_, AppState>) -> Result<String, String> {
     state.coordinator.persist_snapshot_now().await;
+    state.db.checkpoint_wal();
     let db_path = state.storage_dir.join("kuyin.db");
     BackupManager::manual_backup_now(&db_path)
 }
@@ -952,11 +1070,8 @@ fn main() {
             let sc_cfg = ShortcutManager::load_config(&db);
             let _ = ShortcutManager::apply_shortcuts(&handle, &sc_cfg);
 
-            // 主窗口应用 Win11 Mica 云母材质（默认浅色模式）并恢复多显示器安全坐标
-            let is_dark = db
-                .get_setting("theme")
-                .map(|t| t == "dark")
-                .unwrap_or(false);
+            // 主窗口应用 Win11 Mica 云母材质（默认浅色模式，兼容跟随系统深浅色）并恢复多显示器安全坐标
+            let is_dark = resolve_is_dark(&db);
             if let Some(win) = app.get_webview_window("main") {
                 WindowManager::restore_window_bounds(&win, &db);
                 WindowManager::apply_win11_mica(&win, is_dark);
@@ -1009,19 +1124,25 @@ fn main() {
                             }
                         }
                     }
-                    let _ = kugou_bg.get_user_detail().await;
-
-                    // 每日静默自动签到领取概念版畅听 VIP
-                    let day_key = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| (d.as_secs() / 86_400).to_string())
-                        .unwrap_or_default();
-                    if !day_key.is_empty()
-                        && db_bg.get_setting("last_auto_vip_day").as_deref() != Some(day_key.as_str())
-                        && kugou_bg.claim_youth_vip().await.is_ok()
-                    {
-                        let _ = db_bg.set_setting("last_auto_vip_day", &day_key);
-                        log_info("已完成今日概念版 VIP 自动签到领取");
+                    // 每日静默自动签到领取概念版畅听 VIP（统一按东八区日期判断并校验业务状态）
+                    let day_key = kugou::endpoints::current_cn_date_string();
+                    if db_bg.get_setting("last_auto_vip_day").as_deref() != Some(day_key.as_str()) {
+                        if let Ok(vip_res) = kugou_bg.claim_youth_vip().await {
+                            let recv = vip_res.get("receive");
+                            let ok_status = recv
+                                .and_then(|r| r.get("status"))
+                                .and_then(|v| v.as_i64())
+                                == Some(1);
+                            let err_code = recv
+                                .and_then(|r| r.get("error_code").or_else(|| r.get("errcode")))
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(-1);
+                            // 业务返回成功或已领取码(131001/20001 等非鉴权失败)才标记今日完成
+                            if ok_status || err_code == 131001 {
+                                let _ = db_bg.set_setting("last_auto_vip_day", &day_key);
+                                log_info("已完成今日概念版 VIP 自动签到领取");
+                            }
+                        }
                     }
                 }
 
@@ -1057,12 +1178,7 @@ fn main() {
                 if close_behavior == "exit" {
                     api.prevent_close();
                     tauri::async_runtime::spawn(async move {
-                        let st = app.state::<AppState>();
-                        st.coordinator.persist_snapshot_now().await;
-                        st.db.checkpoint_wal();
-                        let _ = purge_webview_temp_cache(&st.storage_dir, 3 * 86_400);
-                        ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
-                        app.exit(0);
+                        graceful_exit_app(app).await;
                     });
                 } else {
                     // 架构红线（四.1）：第 2 级窗口休眠——保存坐标后调用 window.destroy() 彻底销毁 WebView2 进程组，后台内存回落至 12~18MB！
@@ -1120,6 +1236,9 @@ fn main() {
             claim_vip,
             get_vip_detail,
             get_daily_recommend,
+            get_daily_history,
+            get_youth_card_recommend,
+            get_free_listen_songs,
             get_top_playlists,
             get_playlist_detail,
             get_user_playlists,
@@ -1130,19 +1249,22 @@ fn main() {
             delete_playlist,
             get_artist_songs,
             get_album_songs,
-            get_personal_fm,
+            get_fm_config,
+            select_fm_style,
+            start_or_toggle_fm,
+            fm_dislike_next,
             get_rankings,
             get_ranking_songs,
             get_history,
             clear_history,
             list_audio_devices,
             set_audio_device,
+            set_auto_pause_on_other_audio,
             frontend_ready,
             set_theme,
             get_app_settings,
             set_close_behavior,
             close_main_window,
-            get_storage_dir,
             pick_storage_folder,
             set_storage_dir,
             open_storage_folder,

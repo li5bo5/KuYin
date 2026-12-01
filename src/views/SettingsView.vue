@@ -107,6 +107,16 @@
             @change="handleQualityChange"
           />
         </div>
+
+        <div class="setting-row mt-row">
+          <span class="row-label">音频避让</span>
+          <FluentSelect
+            v-model="autoPauseOnOtherAudio"
+            class="row-select"
+            :options="autoPauseOptions"
+            @change="handleAutoPauseChange"
+          />
+        </div>
       </div>
 
       <!-- 4. 全局快捷键配置 -->
@@ -158,7 +168,7 @@
           <SvgIcon name="github" :size="17" />
           <span>关于酷音与开源仓库</span>
         </h3>
-        <p class="card-desc">酷音 KuYin v1.0（首发正式版 · MIT 开源协议）· Windows 11 极简超低内存酷狗概念版音乐播放器</p>
+        <p class="card-desc">酷音 KuYin{{ displayVersion }}（MIT 开源协议）· Windows 11 极简超低内存酷狗概念版音乐播放器</p>
 
         <div class="setting-row">
           <span class="row-label">仓库地址</span>
@@ -185,6 +195,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
+import { getVersion } from '@tauri-apps/api/app';
 import SvgIcon from '../components/SvgIcon.vue';
 import FluentSelect from '../components/FluentSelect.vue';
 import { useAppStore, type ThemePreference } from '../stores/app';
@@ -207,6 +218,11 @@ const qualityOptions = [
   { value: 'flac', label: '无损音质 (FLAC · 需概念版 VIP，无资源自动降级)' },
 ];
 
+const autoPauseOptions = [
+  { value: '1', label: '开启（其他软件发声自动暂停，停止后自动恢复，忽略短提示音）' },
+  { value: '0', label: '关闭（与其他软件同时播放）' },
+];
+
 interface DeviceItem {
   id: string;
   name: string;
@@ -227,10 +243,20 @@ const playerStore = usePlayerStore();
 
 const devices = ref<DeviceItem[]>([]);
 const selectedDeviceId = ref('');
+const autoPauseOnOtherAudio = ref('1');
 const closeBehavior = ref('tray');
 const storageDir = ref('');
 const conflictTip = ref('');
+const appVersion = ref('');
 const repoUrl = 'https://github.com/li5bo5/KuYin';
+
+const displayVersion = computed(() => {
+  const raw = appVersion.value.trim();
+  if (!raw) return '';
+  // 正式发布版（x.y.0）对外展示为 2 段版本号 vX.Y，内部测试版（x.y.z）保留 3 段 vX.Y.Z
+  const formatted = raw.endsWith('.0') ? raw.slice(0, -2) : raw;
+  return ` v${formatted}`;
+});
 
 const deviceOptions = computed(() => [
   { value: '', label: '跟随 Windows 系统默认设备' },
@@ -263,11 +289,13 @@ async function loadSettings() {
       theme: string;
       close_behavior: string;
       selected_device_id: string;
+      auto_pause_on_other_audio: boolean;
       storage_dir: string;
       shortcuts: ShortcutConfig;
     }>('get_app_settings');
     closeBehavior.value = res.close_behavior || 'tray';
     selectedDeviceId.value = res.selected_device_id || '';
+    autoPauseOnOtherAudio.value = res.auto_pause_on_other_audio === false ? '0' : '1';
     storageDir.value = res.storage_dir || '';
     if (res.shortcuts) {
       Object.assign(shortcuts, res.shortcuts);
@@ -330,6 +358,20 @@ function handleQualityChange(val: string) {
   playerStore.setQuality(val);
 }
 
+async function handleAutoPauseChange() {
+  const enabled = autoPauseOnOtherAudio.value === '1';
+  try {
+    await invoke('set_auto_pause_on_other_audio', { enabled });
+    playerStore.showToast(
+      enabled
+        ? '已开启音频避让：其他软件发声时自动暂停，停止后自动恢复'
+        : '已关闭音频避让'
+    );
+  } catch (err: any) {
+    playerStore.showToast(`更新音频避让设置失败：${String(err)}`);
+  }
+}
+
 async function handleCloseBehaviorChange() {
   await invoke('set_close_behavior', { behavior: closeBehavior.value });
   playerStore.showToast(
@@ -379,6 +421,11 @@ async function copyRepoUrl() {
 onMounted(() => {
   loadDevices();
   loadSettings();
+  getVersion()
+    .then((v) => {
+      if (v) appVersion.value = v;
+    })
+    .catch(() => {});
 });
 </script>
 
@@ -466,14 +513,6 @@ onMounted(() => {
   height: 32px;
   font-size: 12px;
   color: var(--text-secondary);
-}
-
-.checkbox-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  cursor: pointer;
 }
 
 .shortcut-grid {

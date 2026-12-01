@@ -72,11 +72,7 @@ impl TrayManager {
                 let state = handle.state::<AppState>();
                 let snap = state.coordinator.get_snapshot().await;
                 let cover_bgra = state.coordinator.get_tray_cover_bgra().await;
-                let is_dark = state
-                    .db
-                    .get_setting("theme")
-                    .map(|t| t == "dark")
-                    .unwrap_or(false);
+                let is_dark = crate::resolve_is_dark(&state.db);
                 let params = super::tray_menu::TrayMenuParams {
                     is_dark,
                     title: snap.current_track.as_ref().map(|t| t.name.clone()),
@@ -160,13 +156,7 @@ impl TrayManager {
             "quit" => {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let state = handle.state::<AppState>();
-                    if let Some(win) = handle.get_webview_window("main") {
-                        WindowManager::save_window_bounds(&win, &state.db);
-                    }
-                    state.coordinator.persist_snapshot_now().await;
-                    crate::ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
-                    handle.exit(0);
+                    crate::graceful_exit_app(handle).await;
                 });
             }
             _ => {}
@@ -178,11 +168,7 @@ impl TrayManager {
     /// - 若处于第 2 级休眠（WebView2 已销毁），秒级重建窗口、应用 Mica 并恢复上次显示器坐标
     pub fn restore_or_create_window(app: &AppHandle) {
         let state = app.state::<AppState>();
-        let is_dark = state
-            .db
-            .get_setting("theme")
-            .map(|t| t == "dark")
-            .unwrap_or(false);
+        let is_dark = crate::resolve_is_dark(&state.db);
 
         if let Some(win) = app.get_webview_window("main") {
             WindowManager::resume_webview(&win);

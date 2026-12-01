@@ -44,6 +44,22 @@ impl PlaybackMode {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FmStyleItem {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FmConfigPayload {
+    pub fixed_styles: Vec<FmStyleItem>,
+    pub slot4_style: FmStyleItem,
+    pub more_styles: Vec<FmStyleItem>,
+    pub selected_style_id: String,
+    pub preview_track: Option<Track>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlayerSnapshot {
     pub current_track: Option<Track>,
     pub is_playing: bool,
@@ -55,4 +71,7 @@ pub struct PlayerSnapshot {
     pub quality: String,
     pub queue_count: usize,
     pub current_index: Option<usize>,
+    pub fm_active: bool,
+    pub fm_style_id: String,
+    pub fm_style_name: String,
 }
