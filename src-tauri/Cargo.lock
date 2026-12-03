@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "kuyin"
-version = "1.1.5"
+version = "1.2.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
