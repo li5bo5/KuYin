@@ -71,7 +71,7 @@ impl TrayManager {
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<AppState>();
                 let snap = state.coordinator.get_snapshot().await;
-                let cover_bgra = state.coordinator.get_tray_cover_bgra().await;
+                let cover_bgra = state.coordinator.peek_tray_cover_bgra().await;
                 let is_dark = crate::resolve_is_dark(&state.db);
                 let params = super::tray_menu::TrayMenuParams {
                     is_dark,
@@ -118,12 +118,7 @@ impl TrayManager {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let state = handle.state::<AppState>();
-                    let snap = state.coordinator.get_snapshot().await;
-                    if snap.is_playing {
-                        let _ = state.coordinator.pause().await;
-                    } else {
-                        let _ = state.coordinator.resume_or_play().await;
-                    }
+                    let _ = state.coordinator.toggle_play_pause().await;
                 });
             }
             "prev" => {
@@ -165,7 +160,7 @@ impl TrayManager {
 
     /// 双级休眠唤醒：
     /// - 若处于第 1 级休眠（最小化在任务栏），0ms 瞬时恢复窗口
-    /// - 若处于第 2 级休眠（WebView2 已销毁），秒级重建窗口、应用 Mica 并恢复上次显示器坐标
+    /// - 若处于第 2 级休眠（WebView2 已销毁），秒级重建窗口、应用 Fluent 窗口边框并恢复上次显示器坐标
     pub fn restore_or_create_window(app: &AppHandle) {
         let state = app.state::<AppState>();
         let is_dark = crate::resolve_is_dark(&state.db);
@@ -175,7 +170,7 @@ impl TrayManager {
             let _ = win.show();
             let _ = win.unminimize();
             let _ = win.set_focus();
-            WindowManager::apply_win11_mica(&win, is_dark);
+            WindowManager::apply_win11_window_style(&win, is_dark);
         } else {
             log_info("从第 2 级托盘休眠状态重建 WebView2 主窗口...");
             let builder =
@@ -191,7 +186,7 @@ impl TrayManager {
 
             if let Ok(win) = builder.build() {
                 WindowManager::restore_window_bounds(&win, &state.db);
-                WindowManager::apply_win11_mica(&win, is_dark);
+                WindowManager::apply_win11_window_style(&win, is_dark);
             }
         }
     }

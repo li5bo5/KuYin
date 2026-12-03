@@ -3,4 +3,4 @@ pub mod crypto;
 pub mod client;
 pub mod endpoints;
 
-pub use client::KugouClient;
+pub use client::{GatewayEvent, KugouClient};

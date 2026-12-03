@@ -1,5 +1,5 @@
 // 架构红线（六.4）：滚动错误日志记录（单文件上限 5 MB，最多保留 2 个日志文件）
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -7,14 +7,46 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024; // 单文件硬性上限 5 MB
 
+struct LoggerFileState {
+    file: Option<File>,
+    current_bytes: u64,
+}
+
 struct RollingFileLogger {
     log_dir: PathBuf,
     current_path: PathBuf,
     backup_path: PathBuf,
-    lock: Mutex<()>,
+    debug_enabled: bool,
+    state: Mutex<LoggerFileState>,
 }
 
 static GLOBAL_LOGGER: OnceLock<RollingFileLogger> = OnceLock::new();
+
+/// 格式化东八区可读时间戳 `YYYY-MM-DD HH:MM:SS`（零外部 chrono 依赖）
+fn format_cn_timestamp() -> String {
+    let secs_cn = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        + 8 * 3600;
+    let days = (secs_cn / 86_400) as i64;
+    let rem = secs_cn % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}")
+}
 
 impl RollingFileLogger {
     fn new(app_data_dir: PathBuf) -> Result<Self, String> {
@@ -33,39 +65,56 @@ impl RollingFileLogger {
             }
         }
 
+        let current_bytes = fs::metadata(&current_path).map(|m| m.len()).unwrap_or(0);
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&current_path)
+            .ok();
+        let debug_enabled = std::env::var("KUYIN_LOG_DEBUG")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
         Ok(Self {
             log_dir,
             current_path,
             backup_path,
-            lock: Mutex::new(()),
+            debug_enabled,
+            state: Mutex::new(LoggerFileState {
+                file,
+                current_bytes,
+            }),
         })
     }
 
     fn write_entry(&self, level: &str, message: &str) {
-        let Ok(_guard) = self.lock.lock() else {
+        let Ok(mut st) = self.state.lock() else {
             return;
         };
 
-        // 检查当前文件大小，达到 5MB 时轮转至 kuyin.1.log（自动覆盖旧备份，严控最多 2 个文件）
-        if let Ok(meta) = fs::metadata(&self.current_path) {
-            if meta.len() >= MAX_LOG_FILE_BYTES {
-                let _ = fs::remove_file(&self.backup_path);
-                let _ = fs::rename(&self.current_path, &self.backup_path);
-            }
+        // 达到 5MB 时关闭当前句柄并轮转至 kuyin.1.log（自动覆盖旧备份，严控最多 2 个文件）
+        if st.current_bytes >= MAX_LOG_FILE_BYTES {
+            st.file = None;
+            let _ = fs::remove_file(&self.backup_path);
+            let _ = fs::rename(&self.current_path, &self.backup_path);
+            st.current_bytes = 0;
         }
 
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let line = format!("[{ts}] [{level}] {message}\n");
+        if st.file.is_none() {
+            st.file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.current_path)
+                .ok();
+            st.current_bytes = fs::metadata(&self.current_path).map(|m| m.len()).unwrap_or(0);
+        }
 
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.current_path)
-        {
-            let _ = file.write_all(line.as_bytes());
+        let ts = format_cn_timestamp();
+        let line = format!("[{ts}] [{level}] {message}\n");
+        if let Some(ref mut f) = st.file {
+            if f.write_all(line.as_bytes()).is_ok() {
+                st.current_bytes = st.current_bytes.saturating_add(line.len() as u64);
+            }
         }
     }
 }
@@ -76,6 +125,14 @@ pub fn init_logger(app_data_dir: PathBuf) -> Result<PathBuf, String> {
     let _ = GLOBAL_LOGGER.set(logger);
     log_info("酷音 KuYin 滚动日志系统已启动（单文件上限 5MB，最多保留 2 个文件）");
     Ok(dir)
+}
+
+pub fn log_debug(msg: &str) {
+    if let Some(logger) = GLOBAL_LOGGER.get() {
+        if logger.debug_enabled {
+            logger.write_entry("DEBUG", msg);
+        }
+    }
 }
 
 pub fn log_info(msg: &str) {

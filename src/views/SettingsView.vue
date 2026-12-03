@@ -12,7 +12,7 @@
           <SvgIcon name="sun" :size="17" />
           <span>界面外观与系统托盘策略</span>
         </h3>
-        <p class="card-desc">默认采用清爽浅色云母主题；关闭主窗口默认隐藏至系统托盘并释放前端内存</p>
+        <p class="card-desc">默认采用清爽浅色 Fluent 实色主题；关闭主窗口默认隐藏至系统托盘并释放前端内存</p>
 
         <div class="setting-row">
           <span class="row-label">外观主题</span>
@@ -202,8 +202,8 @@ import { useAppStore, type ThemePreference } from '../stores/app';
 import { usePlayerStore } from '../stores/player';
 
 const themeOptions = [
-  { value: 'light', label: '浅色模式（默认 · Mica Light）' },
-  { value: 'dark', label: '深色模式（Mica Dark）' },
+  { value: 'light', label: '浅色模式（默认 · Fluent Light）' },
+  { value: 'dark', label: '深色模式（Fluent Dark）' },
   { value: 'system', label: '跟随 Windows 系统深浅色' },
 ];
 
@@ -322,7 +322,11 @@ async function handlePickStorageDir() {
 }
 
 async function openStorageDir() {
-  await invoke('open_storage_folder');
+  try {
+    await invoke('open_storage_folder');
+  } catch (err: any) {
+    playerStore.showToast(`打开缓存目录失败：${String(err)}`);
+  }
 }
 
 async function cleanTempCacheNow() {
@@ -373,12 +377,16 @@ async function handleAutoPauseChange() {
 }
 
 async function handleCloseBehaviorChange() {
-  await invoke('set_close_behavior', { behavior: closeBehavior.value });
-  playerStore.showToast(
-    closeBehavior.value === 'tray'
-      ? '已设为关闭按钮隐藏到系统托盘'
-      : '已设为关闭按钮直接退出程序'
-  );
+  try {
+    await invoke('set_close_behavior', { behavior: closeBehavior.value });
+    playerStore.showToast(
+      closeBehavior.value === 'tray'
+        ? '已设为关闭按钮隐藏到系统托盘'
+        : '已设为关闭按钮直接退出程序'
+    );
+  } catch (err: any) {
+    playerStore.showToast(`更新关闭行为失败：${String(err)}`);
+  }
 }
 
 async function saveShortcuts() {
@@ -398,7 +406,11 @@ async function saveShortcuts() {
 }
 
 async function openLogs() {
-  await invoke('open_log_folder');
+  try {
+    await invoke('open_log_folder');
+  } catch (err: any) {
+    playerStore.showToast(`打开日志目录失败：${String(err)}`);
+  }
 }
 
 async function openRepoUrl() {

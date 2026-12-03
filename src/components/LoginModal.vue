@@ -327,8 +327,12 @@ async function handleSendSms() {
 }
 
 async function handleSmsLogin() {
-  if (!mobile.value.trim() || !smsCode.value.trim()) {
-    errorMsg.value = '请填写手机号与验证码';
+  if (!/^1\d{10}$/.test(mobile.value.trim())) {
+    errorMsg.value = '请输入正确的 11 位手机号码';
+    return;
+  }
+  if (!smsCode.value.trim()) {
+    errorMsg.value = '请填写短信验证码';
     return;
   }
   errorMsg.value = '';

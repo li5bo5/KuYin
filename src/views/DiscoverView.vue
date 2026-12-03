@@ -622,6 +622,9 @@ async function loadSectionData(forceRefresh = false) {
       })
       .filter((p) => !!p.id);
 
+    for (const k of Object.keys(brokenCardCovers)) {
+      delete brokenCardCovers[k];
+    }
     allCards.value = mapped;
     if (page.value > totalPages.value) {
       page.value = 1;

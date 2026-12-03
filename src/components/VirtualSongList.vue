@@ -276,6 +276,15 @@ const canGoNext = computed(() => {
 });
 
 watch(
+  () => props.songs,
+  () => {
+    for (const k of Object.keys(brokenCovers)) {
+      delete brokenCovers[k];
+    }
+  }
+);
+
+watch(
   () => [props.songs, localFilter.value],
   () => {
     if (!isServerMode.value && localPage.value > localTotalPages.value) {

@@ -2,6 +2,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::model::{PlaybackMode, Track};
 
+#[derive(Debug)]
+pub struct RemoveOutcome {
+    pub removed: Option<Track>,
+    pub was_current: bool,
+}
+
 pub struct PlaybackQueue {
     tracks: Vec<Track>,
     current_index: Option<usize>,
@@ -120,7 +126,7 @@ impl PlaybackQueue {
         }
     }
 
-    /// 单曲「下一首播放」：仅把该歌曲插入到当前播放歌曲之后，不切歌；在随机/单曲循环下确保下一首优先播放
+    /// 单曲「下一首播放」：按先进先出（FIFO）顺序插入当前播放曲目之后的待插队尾部，不切歌；在随机/单曲循环下确保按插入顺序优先播放
     pub fn insert_next(&mut self, track: Track) {
         if self.mode == PlaybackMode::Shuffle {
             self.ensure_shuffle_consistent();
@@ -138,18 +144,19 @@ impl PlaybackQueue {
         }
 
         if let Some(idx) = self.current_index {
-            let target = (idx + 1).min(self.tracks.len());
+            let target = (idx + 1 + self.pending_next_count).min(self.tracks.len());
             self.tracks.insert(target, track);
-            self.pending_next_count += 1;
             if self.mode == PlaybackMode::Shuffle {
                 for x in &mut self.shuffle_indices {
                     if *x >= target {
                         *x += 1;
                     }
                 }
-                let s_target = (self.shuffle_pos + 1).min(self.shuffle_indices.len());
+                let s_target =
+                    (self.shuffle_pos + 1 + self.pending_next_count).min(self.shuffle_indices.len());
                 self.shuffle_indices.insert(s_target, target);
             }
+            self.pending_next_count += 1;
         } else {
             self.tracks.push(track);
             self.current_index = Some(0);
@@ -160,21 +167,23 @@ impl PlaybackQueue {
         }
     }
 
-    /// 单曲「添加到队列」：仅追加到队列末尾，不切歌
-    pub fn append_one(&mut self, track: Track) {
+    /// 单曲「添加到队列」：仅追加到队列末尾，不切歌；返回是否为净新增曲目
+    pub fn append_one(&mut self, track: Track) -> bool {
         if self.mode == PlaybackMode::Shuffle {
             self.ensure_shuffle_consistent();
         }
 
+        let mut net_added = true;
         if let Some(existing) = self
             .tracks
             .iter()
             .position(|t| t.hash.eq_ignore_ascii_case(&track.hash))
         {
             if Some(existing) == self.current_index {
-                return;
+                return false;
             }
             self.remove_index_internal(existing);
+            net_added = false;
         }
 
         let new_idx = self.tracks.len();
@@ -185,20 +194,23 @@ impl PlaybackQueue {
         if self.mode == PlaybackMode::Shuffle {
             self.shuffle_indices.push(new_idx);
         }
+        net_added
     }
 
-    /// 歌单/列表「添加队列」：将所有歌曲追加到队列末尾，不切歌，返回添加曲目数
+    /// 歌单/列表「添加队列」：将所有歌曲追加到队列末尾，不切歌，返回实际净新增曲目数
     pub fn append_tracks(&mut self, new_tracks: Vec<Track>) -> usize {
         if new_tracks.is_empty() {
             return 0;
         }
-        let total = new_tracks.len();
         let was_empty = self.tracks.is_empty();
+        let mut added = 0usize;
         for t in new_tracks {
-            self.append_one(t);
+            if self.append_one(t) {
+                added += 1;
+            }
         }
-        if self.mode == PlaybackMode::Shuffle && self.shuffle_indices.len() > 1 {
-            let tail_len = total.min(self.shuffle_indices.len());
+        if self.mode == PlaybackMode::Shuffle && self.shuffle_indices.len() > 1 && added > 0 {
+            let tail_len = added.min(self.shuffle_indices.len());
             let start = if was_empty {
                 1
             } else {
@@ -221,13 +233,38 @@ impl PlaybackQueue {
                 }
             }
         }
-        total
+        added
     }
 
-    fn remove_index_internal(&mut self, index: usize) -> Option<Track> {
+    fn remove_index_internal(&mut self, index: usize) -> RemoveOutcome {
         if index >= self.tracks.len() {
-            return None;
+            return RemoveOutcome {
+                removed: None,
+                was_current: false,
+            };
         }
+        let prev_curr = self.current_index;
+        let was_current = prev_curr == Some(index);
+
+        // 若移除了位于待插队窗口内的曲目，同步递减 pending_next_count
+        if let Some(curr) = prev_curr {
+            if was_current {
+                self.pending_next_count = 0;
+            } else if self.pending_next_count > 0 {
+                if self.mode == PlaybackMode::Shuffle {
+                    if let Some(s_idx) = self.shuffle_indices.iter().position(|&x| x == index) {
+                        if s_idx > self.shuffle_pos
+                            && s_idx <= self.shuffle_pos + self.pending_next_count
+                        {
+                            self.pending_next_count -= 1;
+                        }
+                    }
+                } else if index > curr && index <= curr + self.pending_next_count {
+                    self.pending_next_count -= 1;
+                }
+            }
+        }
+
         let removed = self.tracks.remove(index);
         if let Some(curr) = self.current_index {
             if curr == index {
@@ -256,15 +293,43 @@ impl PlaybackQueue {
                     *x -= 1;
                 }
             }
+            if was_current && !self.shuffle_indices.is_empty() {
+                if let Some(&new_track_idx) = self.shuffle_indices.get(self.shuffle_pos) {
+                    self.current_index = Some(new_track_idx);
+                }
+            }
         }
-        Some(removed)
+        RemoveOutcome {
+            removed: Some(removed),
+            was_current,
+        }
     }
 
-    pub fn remove_at(&mut self, index: usize) -> Option<Track> {
+    pub fn remove_at(&mut self, index: usize) -> RemoveOutcome {
         if self.mode == PlaybackMode::Shuffle {
             self.ensure_shuffle_consistent();
         }
         self.remove_index_internal(index)
+    }
+
+    /// FM 无限流场景头部裁剪：当已播历史超出阈值时裁掉最旧曲目（保留最近 `keep_played` 首供「上一首」回退）
+    pub fn trim_played_head(&mut self, trigger_index: usize, keep_played: usize) -> usize {
+        let Some(curr) = self.current_index else {
+            return 0;
+        };
+        if curr <= trigger_index || curr <= keep_played {
+            return 0;
+        }
+        let drop_count = curr - keep_played;
+        self.tracks.drain(0..drop_count);
+        self.current_index = Some(curr - drop_count);
+        if self.mode == PlaybackMode::Shuffle {
+            self.reshuffle();
+        } else {
+            self.shuffle_indices.clear();
+            self.shuffle_pos = 0;
+        }
+        drop_count
     }
 
     pub fn clear(&mut self) {
@@ -284,6 +349,7 @@ impl PlaybackQueue {
         if self.mode == PlaybackMode::Shuffle {
             self.ensure_shuffle_consistent();
         }
+        self.pending_next_count = 0;
         let item = self.tracks.remove(from);
         self.tracks.insert(to, item);
 
@@ -331,7 +397,10 @@ impl PlaybackQueue {
         if self.mode == PlaybackMode::Single {
             return self.get_current_track();
         }
-        self.advance_next(self.mode == PlaybackMode::Loop)
+        self.advance_next(matches!(
+            self.mode,
+            PlaybackMode::Loop | PlaybackMode::Shuffle
+        ))
     }
 
     /// 当前曲目全部品质重试后仍无法播放时，按当前播放规则跳过至下一首（避免单曲循环原地死锁）
@@ -359,7 +428,23 @@ impl PlaybackQueue {
             if self.shuffle_indices.is_empty() {
                 return None;
             }
-            self.shuffle_pos = (self.shuffle_pos + 1) % self.shuffle_indices.len();
+            if self.shuffle_pos + 1 < self.shuffle_indices.len() {
+                self.shuffle_pos += 1;
+                let next_idx = self.shuffle_indices[self.shuffle_pos];
+                self.current_index = Some(next_idx);
+                return self.tracks.get(next_idx).cloned();
+            }
+            if !wrap_around {
+                return None;
+            }
+            // 一轮随机序列播完绕回时重新洗牌（并避免与上一轮最后一首相同）
+            let last_idx = self.current_index;
+            self.reshuffle();
+            if self.shuffle_indices.len() > 1 && Some(self.shuffle_indices[0]) == last_idx {
+                self.shuffle_pos = 1;
+            } else {
+                self.shuffle_pos = 0;
+            }
             let next_idx = self.shuffle_indices[self.shuffle_pos];
             self.current_index = Some(next_idx);
             return self.tracks.get(next_idx).cloned();
@@ -463,5 +548,108 @@ impl PlaybackQueue {
         }
         self.shuffle_indices = indices;
         self.shuffle_pos = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_track(id: &str) -> Track {
+        Track {
+            hash: format!("hash_{id}"),
+            name: format!("Song {id}"),
+            singer: "Singer".to_string(),
+            album_id: None,
+            album_audio_id: None,
+            duration: 180,
+            cover_url: None,
+            fileid: None,
+        }
+    }
+
+    #[test]
+    fn test_sequence_and_loop_navigation() {
+        let mut q = PlaybackQueue::new();
+        q.set_queue(vec![mk_track("1"), mk_track("2")], Some(0));
+        assert_eq!(q.next_on_ended().unwrap().hash, "hash_2");
+        assert!(q.next_on_ended().is_none());
+
+        q.set_mode(PlaybackMode::Loop);
+        assert_eq!(q.next_on_ended().unwrap().hash, "hash_1");
+        assert_eq!(q.previous_track().unwrap().hash, "hash_2");
+    }
+
+    #[test]
+    fn test_single_mode_respects_pending_next_and_remove() {
+        let mut q = PlaybackQueue::new();
+        q.set_mode(PlaybackMode::Single);
+        q.set_queue(vec![mk_track("1"), mk_track("2")], Some(0));
+        q.insert_next(mk_track("A"));
+        q.insert_next(mk_track("B"));
+        // FIFO: 1 -> A -> B -> 2
+        assert_eq!(q.get_tracks()[1].hash, "hash_A");
+        assert_eq!(q.get_tracks()[2].hash, "hash_B");
+        // 移除待播插队项 A 后，pending_next_count 同步递减
+        let out = q.remove_at(1);
+        assert!(!out.was_current);
+        assert_eq!(q.next_on_ended().unwrap().hash, "hash_B");
+        // 插队消费完后恢复单曲循环
+        assert_eq!(q.next_on_ended().unwrap().hash, "hash_B");
+    }
+
+    #[test]
+    fn test_remove_current_item_reports_flag() {
+        let mut q = PlaybackQueue::new();
+        q.set_queue(vec![mk_track("1"), mk_track("2"), mk_track("3")], Some(1));
+        let out = q.remove_at(1);
+        assert!(out.was_current);
+        assert_eq!(out.removed.unwrap().hash, "hash_2");
+        assert_eq!(q.get_current_track().unwrap().hash, "hash_3");
+
+        let out_last = q.remove_at(1);
+        assert!(out_last.was_current);
+        assert_eq!(q.get_current_track().unwrap().hash, "hash_1");
+
+        let out_empty = q.remove_at(0);
+        assert!(out_empty.was_current);
+        assert!(q.get_current_track().is_none());
+    }
+
+    #[test]
+    fn test_append_tracks_counts_net_added() {
+        let mut q = PlaybackQueue::new();
+        q.set_queue(vec![mk_track("1"), mk_track("2")], Some(0));
+        let added = q.append_tracks(vec![mk_track("1"), mk_track("2"), mk_track("3")]);
+        assert_eq!(added, 1);
+        assert_eq!(q.len(), 3);
+    }
+
+    #[test]
+    fn test_trim_played_head_keeps_window_and_index() {
+        let mut q = PlaybackQueue::new();
+        let tracks: Vec<Track> = (0..180).map(|i| mk_track(&i.to_string())).collect();
+        q.set_queue(tracks, Some(160));
+        let dropped = q.trim_played_head(150, 50);
+        assert_eq!(dropped, 110);
+        assert_eq!(q.get_current_index(), Some(50));
+        assert_eq!(q.get_current_track().unwrap().hash, "hash_160");
+        assert_eq!(q.len(), 70);
+    }
+
+    #[test]
+    fn test_shuffle_wrap_reshuffles_without_immediate_repeat() {
+        let mut q = PlaybackQueue::new();
+        q.set_mode(PlaybackMode::Shuffle);
+        q.set_queue(
+            vec![mk_track("1"), mk_track("2"), mk_track("3"), mk_track("4")],
+            Some(0),
+        );
+        let mut last = q.get_current_track().unwrap().hash;
+        for _ in 0..8 {
+            let next = q.next_on_ended().unwrap().hash;
+            assert_ne!(next, last);
+            last = next;
+        }
     }
 }

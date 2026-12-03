@@ -47,7 +47,7 @@ pub fn bytes_to_hex(bytes: &[u8]) -> String {
 /// 十六进制字符串转字节数组
 pub fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
     let clean = hex.trim();
-    if !clean.len().is_multiple_of(2) {
+    if clean.len() % 2 != 0 {
         return Err("十六进制字符串长度必须为偶数".to_string());
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
@@ -276,12 +276,17 @@ pub fn decode_krc_lyrics(base64_str: &str) -> Result<String, String> {
         *byte ^= KRC_XOR_KEY[i % 16];
     }
 
-    // Zlib 解压
-    let mut decoder = ZlibDecoder::new(&decrypted[..]);
+    // Zlib 解压（硬性限制最大解压体积 512 KB，防畸形压缩包引发内存暴涨）
+    const MAX_LYRIC_BYTES: u64 = 512 * 1024;
+    let decoder = ZlibDecoder::new(&decrypted[..]);
+    let mut limited = decoder.take(MAX_LYRIC_BYTES + 1);
     let mut uncompressed = String::new();
-    decoder
+    limited
         .read_to_string(&mut uncompressed)
         .map_err(|e| format!("Zlib 解压 KRC 失败: {e:?}"))?;
+    if uncompressed.len() as u64 > MAX_LYRIC_BYTES {
+        return Err("歌词解压体积超出安全上限".to_string());
+    }
 
     Ok(clean_krc_to_lrc(&uncompressed))
 }

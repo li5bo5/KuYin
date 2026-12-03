@@ -163,6 +163,33 @@ impl Database {
         Ok(())
     }
 
+    /// 仅增量更新播放进度、音量与模式（当播放队列未变更时跳过整表 JSON 序列化与大字段覆盖）
+    pub fn update_playback_progress_only(
+        &self,
+        track_hash: Option<&str>,
+        position_ms: u64,
+        volume: f64,
+        mode: &str,
+    ) -> Result<bool, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "数据库锁获取失败".to_string())?;
+        let affected = conn
+            .execute(
+                "UPDATE playback_snapshot
+                 SET current_track_hash = ?1,
+                     position_ms = ?2,
+                     volume = ?3,
+                     mode = ?4,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = 1",
+                params![track_hash, position_ms as i64, volume, mode],
+            )
+            .map_err(|e| format!("增量更新播放进度失败: {e:?}"))?;
+        Ok(affected > 0)
+    }
+
     pub fn load_playback_snapshot(&self) -> Option<SavedPlaybackSnapshot> {
         let conn = self.conn.lock().ok()?;
         let mut stmt = conn

@@ -151,6 +151,7 @@ const searchInputRef = ref<HTMLInputElement | null>(null);
 
 const appWindow = getCurrentWindow();
 let debounceTimer: number | null = null;
+let suggestSeq = 0;
 
 const safeAvatar = computed(() => formatSafeCover(appStore.authProfile.pic, 100));
 const displayVipText = computed(() => {
@@ -183,12 +184,15 @@ async function closeWindow() {
 }
 
 async function fetchSuggestions(kw: string) {
+  const seq = ++suggestSeq;
   if (!kw) {
     suggestions.value = [];
+    selectedSuggestIdx.value = -1;
     return;
   }
   try {
     const res = await invoke<any>('search_suggest', { keyword: kw });
+    if (seq !== suggestSeq) return;
     const list: string[] = [];
     const groups = res?.data;
     if (Array.isArray(groups)) {
@@ -209,6 +213,7 @@ async function fetchSuggestions(kw: string) {
     suggestions.value = list;
     selectedSuggestIdx.value = -1;
   } catch {
+    if (seq !== suggestSeq) return;
     suggestions.value = [];
     selectedSuggestIdx.value = -1;
   }
@@ -314,6 +319,11 @@ function selectSuggestion(tip: string) {
 }
 
 function clearSearch() {
+  suggestSeq++;
+  if (debounceTimer) {
+    clearTimeout(debounceTimer);
+    debounceTimer = null;
+  }
   inputKeyword.value = '';
   suggestions.value = [];
   showSuggestions.value = false;
@@ -334,13 +344,27 @@ async function handleClaimVip() {
   }
   try {
     customVipTip.value = '领取中...';
-    await invoke('claim_vip');
-    appStore.vipActive = true;
-    customVipTip.value = 'VIP已生效';
-    playerStore.showToast('今日概念版畅听 VIP 领取成功！');
-  } catch {
-    customVipTip.value = '今日已领';
-    playerStore.showToast('今日已完成签到或暂无需重复领取');
+    const res = await invoke<any>('claim_vip');
+    const recv = res?.receive ?? res;
+    const status = Number(recv?.status ?? 0);
+    const errCode = Number(recv?.error_code ?? recv?.errcode ?? 0);
+    if (status === 1) {
+      appStore.vipActive = true;
+      customVipTip.value = 'VIP已生效';
+      playerStore.showToast('今日概念版畅听 VIP 领取成功！');
+    } else if (errCode === 131001) {
+      appStore.vipActive = true;
+      customVipTip.value = '今日已领';
+      playerStore.showToast('今日已完成签到，VIP 权益持续生效中');
+    } else {
+      customVipTip.value = '';
+      const msg =
+        recv?.error_msg || recv?.errmsg || recv?.error || '今日 VIP 签到未成功，请稍后重试';
+      playerStore.showToast(String(msg));
+    }
+  } catch (err: any) {
+    customVipTip.value = '';
+    playerStore.showToast(`VIP 签到失败：${String(err)}`);
   }
 }
 

@@ -66,7 +66,7 @@ function clearLineTimer() {
 }
 
 function getEstimatedPosMs(): number {
-  if (!playerStore.isPlaying || anchorTime <= 0) {
+  if (!playerStore.isPlaying || playerStore.isBuffering || anchorTime <= 0) {
     return anchorPosMs;
   }
   return anchorPosMs + Math.max(0, performance.now() - anchorTime);
@@ -74,7 +74,7 @@ function getEstimatedPosMs(): number {
 
 function scheduleNextLine() {
   clearLineTimer();
-  if (!playerStore.showLyrics || !playerStore.isPlaying) {
+  if (!playerStore.showLyrics || !playerStore.isPlaying || playerStore.isBuffering) {
     return;
   }
   const lines = playerStore.lyricLines;
@@ -86,7 +86,7 @@ function scheduleNextLine() {
   const delay = Math.max(16, lines[nextIdx].timeMs - nowPos);
   lineTimer = window.setTimeout(() => {
     lineTimer = null;
-    if (!playerStore.showLyrics || !playerStore.isPlaying) {
+    if (!playerStore.showLyrics || !playerStore.isPlaying || playerStore.isBuffering) {
       return;
     }
     displayIndex.value = nextIdx;
@@ -145,7 +145,7 @@ watch(
 );
 
 watch(
-  () => [playerStore.snapshotUpdatedAt, playerStore.isPlaying],
+  () => [playerStore.snapshotUpdatedAt, playerStore.isPlaying, playerStore.isBuffering],
   () => {
     if (playerStore.showLyrics) {
       syncFromSnapshot(false);

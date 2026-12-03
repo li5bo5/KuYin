@@ -68,7 +68,7 @@
               v-if="!pl.isDefaultLike"
               class="pl-del-btn"
               title="删除或取消收藏此歌单"
-              @click.stop="handleDeletePlaylist(pl)"
+              @click.stop="requestDeletePlaylist(pl)"
             >
               <SvgIcon name="trash" :size="13" />
             </button>
@@ -100,6 +100,35 @@
         </button>
       </div>
     </template>
+
+    <div
+      v-if="pendingDeletePl"
+      class="confirm-backdrop"
+      @click.self="pendingDeletePl = null"
+    >
+      <div class="confirm-dialog">
+        <h3 class="confirm-title">确认删除歌单</h3>
+        <p class="confirm-desc">
+          确定要删除或取消收藏歌单「{{ pendingDeletePl.name }}」吗？此操作会同步至酷狗云端。
+        </p>
+        <div class="confirm-actions">
+          <button
+            class="fluent-btn fluent-btn-auto"
+            :disabled="deletingPl"
+            @click="pendingDeletePl = null"
+          >
+            取消
+          </button>
+          <button
+            class="fluent-btn fluent-btn-auto confirm-danger-btn"
+            :disabled="deletingPl"
+            @click="confirmDeletePlaylist"
+          >
+            {{ deletingPl ? '删除中...' : '确认删除' }}
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -141,6 +170,8 @@ const listLoading = computed(() => appStore.userPlaylistsLoading);
 
 const showCreateBox = ref(false);
 const newPlaylistName = ref('');
+const pendingDeletePl = ref<UserPlaylistCard | null>(null);
+const deletingPl = ref(false);
 
 const plTotalPages = computed(() =>
   Math.max(1, Math.ceil(userPlaylists.value.length / PAGE_SIZE))
@@ -178,13 +209,23 @@ async function handleCreatePlaylist() {
   }
 }
 
-async function handleDeletePlaylist(pl: UserPlaylistCard) {
+function requestDeletePlaylist(pl: UserPlaylistCard) {
+  pendingDeletePl.value = pl;
+}
+
+async function confirmDeletePlaylist() {
+  const pl = pendingDeletePl.value;
+  if (!pl || deletingPl.value) return;
+  deletingPl.value = true;
   try {
     await invoke('delete_playlist', { listid: pl.listid });
+    pendingDeletePl.value = null;
     playerStore.showToast(`已移除歌单「${pl.name}」`);
     await loadUserPlaylists();
   } catch (err: any) {
     playerStore.showToast(`删除歌单失败：${String(err)}`);
+  } finally {
+    deletingPl.value = false;
   }
 }
 
@@ -199,6 +240,15 @@ function openUserPlaylist(pl: UserPlaylistCard) {
     listid: pl.listid,
   });
 }
+
+watch(
+  () => appStore.userPlaylists,
+  () => {
+    for (const k of Object.keys(brokenPlCovers)) {
+      delete brokenPlCovers[Number(k)];
+    }
+  }
+);
 
 watch(
   () => appStore.activePlaylist,
@@ -357,5 +407,55 @@ onMounted(() => {
   font-size: 11px;
   color: var(--text-tertiary);
   margin-top: 2px;
+}
+
+.confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.42);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 320;
+}
+
+.confirm-dialog {
+  width: 340px;
+  padding: 20px 22px;
+  background: var(--bg-popover);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.confirm-title {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.confirm-desc {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.confirm-danger-btn {
+  background: #dc2626;
+  color: #ffffff;
+  border-color: transparent;
+}
+
+.confirm-danger-btn:hover {
+  background: #b91c1c;
 }
 </style>

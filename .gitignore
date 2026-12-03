@@ -10,7 +10,9 @@ node_modules/
 
 # 本地只读参考仓库与内部开发文档 (严禁提交)
 .agents/
+.workbuddy/
 开发文档/
+审计报告/
 EchoMusic/
 MoeKoeMusic/
 KuGouMusicApi/

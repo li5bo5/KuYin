@@ -8,10 +8,10 @@ use crate::storage::log_warn;
 
 /// 外部音频探测周期（毫秒）：仅在播放中或等待自动恢复时以低开销运行，其余时间完全休眠（0% CPU）
 const POLL_INTERVAL_MS: u64 = 250;
-/// 短提示音防抖阈值（毫秒）：外部持续出声满 500ms 才触发自动暂停，屏蔽微信/系统短提示音
-const PAUSE_HOLD_MS: u64 = 500;
-/// 延迟自动恢复阈值（毫秒）：外部彻底安静满 2500ms 后自动恢复播放，避免视频切条/卡顿闪烁
-const RESUME_HOLD_MS: u64 = 2500;
+/// 短提示音防抖阈值（毫秒）：外部持续出声满 2000ms（2s）才触发自动暂停，屏蔽微信/系统短提示音
+const PAUSE_HOLD_MS: u64 = 2000;
+/// 延迟自动恢复阈值（毫秒）：外部彻底安静满 1500ms（1.5s）后自动恢复播放，避免视频切条/卡顿闪烁
+const RESUME_HOLD_MS: u64 = 1500;
 /// 解除用户手动覆盖抑制的安静门槛（毫秒）
 const SUPPRESS_RELEASE_MS: u64 = 750;
 /// 有效发声电平阈值（过滤静音底噪与微弱直流偏移）
@@ -243,7 +243,6 @@ fn run_blocking_probe_session(
     let mut session_mgr: Option<IAudioSessionManager2> = resolve_session_manager(&enumerator);
     let mut active_streak_ms: u64 = 0;
     let mut silent_streak_ms: u64 = 0;
-    let mut pause_signal_sent = false;
     let mut resume_signal_sent = false;
 
     while control.is_active() {
@@ -274,17 +273,15 @@ fn run_blocking_probe_session(
 
             if control.suppress_until_silent.load(Ordering::SeqCst) {
                 active_streak_ms = 0;
-            } else if !is_auto_paused && !pause_signal_sent {
+            } else if !is_auto_paused {
                 active_streak_ms = active_streak_ms.saturating_add(POLL_INTERVAL_MS);
                 if active_streak_ms >= PAUSE_HOLD_MS {
-                    pause_signal_sent = true;
                     active_streak_ms = 0;
                     let _ = tx.send(ExternalAudioEvent::ExternalAudioStarted);
                 }
             }
         } else {
             active_streak_ms = 0;
-            pause_signal_sent = false;
             silent_streak_ms = silent_streak_ms.saturating_add(POLL_INTERVAL_MS);
 
             if silent_streak_ms >= SUPPRESS_RELEASE_MS

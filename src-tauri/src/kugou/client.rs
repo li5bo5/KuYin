@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lru::LruCache;
 use reqwest::{Client, Method};
@@ -13,6 +13,14 @@ use crate::storage::log_warn;
 
 use super::config::{calculate_mid, LITE_APPID, LITE_CLIENTVER};
 use super::crypto::{sign_key, signature_android_params, signature_web_params};
+
+#[derive(Clone, Debug)]
+pub enum GatewayEvent {
+    AuthExpired(String),
+    RiskAlert(String),
+}
+
+type GatewayEventCallback = Arc<dyn Fn(GatewayEvent) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncryptType {
@@ -75,7 +83,9 @@ pub struct KugouClient {
     t1: Arc<Mutex<String>>,
     verify_auth: Arc<Mutex<String>>,
     search_cancel: Arc<Mutex<Option<CancellationToken>>>,
-    gateway_alert: Arc<Mutex<Option<String>>>,
+    suggest_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    wx_ticket_cache: Arc<Mutex<Option<(String, Instant)>>>,
+    gateway_callback: OnceLock<GatewayEventCallback>,
 }
 
 impl KugouClient {
@@ -106,12 +116,34 @@ impl KugouClient {
             t1: Arc::new(Mutex::new(String::new())),
             verify_auth: Arc::new(Mutex::new(String::new())),
             search_cancel: Arc::new(Mutex::new(None)),
-            gateway_alert: Arc::new(Mutex::new(None)),
+            suggest_cancel: Arc::new(Mutex::new(None)),
+            wx_ticket_cache: Arc::new(Mutex::new(None)),
+            gateway_callback: OnceLock::new(),
         }
     }
 
-    pub async fn take_gateway_alert(&self) -> Option<String> {
-        self.gateway_alert.lock().await.take()
+    pub fn set_gateway_callback(&self, cb: GatewayEventCallback) {
+        let _ = self.gateway_callback.set(cb);
+    }
+
+    pub async fn get_cached_wx_ticket(&self) -> Option<String> {
+        let guard = self.wx_ticket_cache.lock().await;
+        if let Some((ref ticket, ref created_at)) = *guard {
+            if created_at.elapsed() < Duration::from_secs(7000) {
+                return Some(ticket.clone());
+            }
+        }
+        None
+    }
+
+    pub async fn set_cached_wx_ticket(&self, ticket: String) {
+        let mut guard = self.wx_ticket_cache.lock().await;
+        *guard = Some((ticket, Instant::now()));
+    }
+
+    pub async fn clear_cached_wx_ticket(&self) {
+        let mut guard = self.wx_ticket_cache.lock().await;
+        *guard = None;
     }
 
     pub fn guid(&self) -> &str {
@@ -275,6 +307,17 @@ impl KugouClient {
         token
     }
 
+    /// 每次发起新搜索联想时自动取消上一次未完成的联想请求
+    pub async fn next_suggest_token(&self) -> CancellationToken {
+        let mut guard = self.suggest_cancel.lock().await;
+        if let Some(prev) = guard.take() {
+            prev.cancel();
+        }
+        let token = CancellationToken::new();
+        *guard = Some(token.clone());
+        token
+    }
+
     pub fn unix_secs() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -429,6 +472,20 @@ impl KugouClient {
 
             match resp_res {
                 Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_server_error() || status.as_u16() == 429 {
+                        last_err = format!("上游网关暂时不可用 (HTTP {})", status.as_u16());
+                        log_warn(&format!(
+                            "酷狗接口 HTTP 状态重试 ({}/{max_attempts}) {}: {last_err}",
+                            attempt + 1,
+                            opts.path
+                        ));
+                        continue;
+                    }
+                    if !status.is_success() {
+                        return Err(format!("请求失败 (HTTP {})", status.as_u16()));
+                    }
+
                     let bytes_fut = resp.bytes();
                     let bytes_res = if let Some(ref ct) = opts.cancel_token {
                         tokio::select! {
@@ -507,15 +564,21 @@ impl KugouClient {
         if matches!(err_code, 20018 | 30001 | 10018) {
             let has_token = !self.token.lock().await.is_empty();
             if has_token {
-                log_warn(&format!("检测到酷狗登录令牌已过期 (err_code={err_code})，已清理短期凭证"));
+                log_warn(&format!("检测到酷狗登录令牌已过期 (err_code={err_code})，已清理本地登录态"));
                 self.update_auth("", "0", Some("")).await;
-                *self.gateway_alert.lock().await =
-                    Some("酷狗账号登录状态已过期，请重新登录".to_string());
+                if let Some(cb) = self.gateway_callback.get() {
+                    cb(GatewayEvent::AuthExpired(
+                        "酷狗账号登录状态已过期，请重新登录".to_string(),
+                    ));
+                }
             }
         } else if matches!(err_code, 20022 | 30002 | 10032) {
             log_warn(&format!("触发酷狗风控验证拦截 (err_code={err_code})"));
-            *self.gateway_alert.lock().await =
-                Some("触发酷狗安全风控校验，请稍后重试或使用扫码重新登录".to_string());
+            if let Some(cb) = self.gateway_callback.get() {
+                cb(GatewayEvent::RiskAlert(
+                    "触发酷狗安全风控校验，请稍后重试或使用扫码重新登录".to_string(),
+                ));
+            }
         }
 
         if use_cache && (err_code == 0 || err_code == 200) {

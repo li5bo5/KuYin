@@ -170,42 +170,52 @@ const loading = ref(false);
 const page = ref(1);
 const totalCount = ref(0);
 const hasMore = ref(false);
+let searchSeq = 0;
 
 const entityTotalPages = computed(() =>
   totalCount.value > 0 ? Math.max(1, Math.ceil(totalCount.value / PAGE_SIZE)) : 0
 );
 
 async function doSearch() {
-  if (!appStore.searchKeyword.trim()) {
+  const seq = ++searchSeq;
+  const kw = appStore.searchKeyword.trim();
+  if (!kw) {
     songs.value = [];
     entities.value = [];
     totalCount.value = 0;
     hasMore.value = false;
+    loading.value = false;
     return;
   }
 
+  for (const k of Object.keys(brokenEntityCovers)) {
+    delete brokenEntityCovers[k];
+  }
+  const activeType = searchType.value;
+  const activePage = page.value;
   loading.value = true;
   try {
     const res = await invoke<any>('search', {
-      keyword: appStore.searchKeyword,
-      page: page.value,
+      keyword: kw,
+      page: activePage,
       pagesize: PAGE_SIZE,
-      searchType: searchType.value,
+      searchType: activeType,
     });
+    if (seq !== searchSeq) return;
 
     const d = res?.data ?? res;
     const rawTotal = Number(d?.total ?? d?.count ?? d?.total_count ?? res?.total ?? 0);
     totalCount.value = Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 0;
 
-    if (searchType.value === 'song') {
+    if (activeType === 'song') {
       const list = extractTracksFromResponse(res);
       songs.value = list.slice(0, PAGE_SIZE);
       hasMore.value =
-        totalCount.value > 0 ? page.value * PAGE_SIZE < totalCount.value : list.length >= PAGE_SIZE;
+        totalCount.value > 0 ? activePage * PAGE_SIZE < totalCount.value : list.length >= PAGE_SIZE;
     } else {
       const rawLists: any[] =
         res?.data?.lists || res?.data?.info || res?.data?.list || [];
-      if (searchType.value === 'author') {
+      if (activeType === 'author') {
         entities.value = rawLists
           .slice(0, PAGE_SIZE)
           .map((a: any) => ({
@@ -216,7 +226,7 @@ async function doSearch() {
             kind: 'artist' as const,
           }))
           .filter((a) => !!a.id);
-      } else if (searchType.value === 'album') {
+      } else if (activeType === 'album') {
         entities.value = rawLists
           .slice(0, PAGE_SIZE)
           .map((al: any) => ({
@@ -241,13 +251,16 @@ async function doSearch() {
       }
       hasMore.value =
         totalCount.value > 0
-          ? page.value * PAGE_SIZE < totalCount.value
+          ? activePage * PAGE_SIZE < totalCount.value
           : rawLists.length >= PAGE_SIZE;
     }
   } catch (err) {
+    if (seq !== searchSeq) return;
     console.warn('搜索请求结束或取消:', err);
   } finally {
-    loading.value = false;
+    if (seq === searchSeq) {
+      loading.value = false;
+    }
   }
 }
 

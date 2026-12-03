@@ -11,7 +11,7 @@
 <p align="center">
   <a href="#-内存与性能表现"><img src="https://img.shields.io/badge/%E5%90%8E%E5%8F%B0%E5%86%85%E5%AD%98-%E2%89%A4%2018%20MB-brightgreen.svg" alt="Memory" /></a>
   <a href="#-核心技术栈"><img src="https://img.shields.io/badge/Tauri-2.0-blue.svg" alt="Tauri" /></a>
-  <a href="#-核心技术栈"><img src="https://img.shields.io/badge/Rust-1.75+-orange.svg" alt="Rust" /></a>
+  <a href="#-核心技术栈"><img src="https://img.shields.io/badge/Rust-1.80+-orange.svg" alt="Rust" /></a>
   <a href="#-核心技术栈"><img src="https://img.shields.io/badge/Vue-3.5-42b883.svg" alt="Vue" /></a>
   <a href="#-系统要求"><img src="https://img.shields.io/badge/Platform-Windows%2011%20%7C%2010-0078d4.svg" alt="Platform" /></a>
   <a href="https://github.com"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License" /></a>
@@ -51,6 +51,7 @@
 ### 0. 特殊功能
 - **智能音频避让**：基于 Windows 原生 WASAPI 实时电平检测，其他软件持续发声时自动平滑淡出暂停，对方停止后延迟自动淡入恢复，自动忽略微信/系统短提示音，支持设置开关且托盘后台全程生效。
 - **输出检测**：支持检测系统音频设备插拔（蓝牙/有线/耳机/音箱），指定输出设备断开时自动暂停，设备恢复重连后自动重建音频拓扑并恢复播放。
+- **音量联动**：音量滑动至 0 或点击静音自动进入暂停，拉高音量或取消静音自动恢复播放。
 - **快捷搜索**：实时搜索，上下键选择，Enter确认，Esc回退。
 
 ### 1. 海量曲库与播放体验
@@ -118,7 +119,7 @@
 ### 环境准备
 1. 操作系统：Windows 10 / Windows 11 (64 位)
 2. 安装 [Node.js](https://nodejs.org/) (建议 LTS 18+ 或 20+)
-3. 安装 [Rust](https://www.rust-lang.org/) 工具链 (`rustup default stable-x86_64-pc-windows-msvc`)
+3. 安装 [Rust](https://www.rust-lang.org/) 工具链（建议 1.80+，`rustup default stable-x86_64-pc-windows-msvc`）
 4. 确保安装了 Visual Studio C++ 生成工具 (MSVC)
 
 ### 构建步骤
@@ -132,7 +133,7 @@ cd KuYin
 npm install
 
 # 3. 运行本地开发环境
-npm run tauri dev
+npx @tauri-apps/cli dev
 
 # 4. 编译 Release 便携版可执行文件
 npm run build

@@ -184,6 +184,7 @@ const activeBlindboxTagId = ref('');
 const todayDailySongs = ref<Track[]>([]);
 const dailyHistoryList = ref<DailyHistoryItem[]>([]);
 const activeDailyHistoryKey = ref('today');
+let detailSeq = 0;
 
 const safeHeroCover = computed(() =>
   formatSafeCover(appStore.activePlaylist?.cover, 240)
@@ -287,7 +288,12 @@ async function handleCollectExternal() {
   }
 }
 
-async function loadBlindboxTagSongs(tag: BlindboxTag, forceRefresh = false) {
+async function loadBlindboxTagSongs(
+  tag: BlindboxTag,
+  forceRefresh = false,
+  inheritedSeq?: number
+) {
+  const seq = inheritedSeq ?? ++detailSeq;
   activeBlindboxTagId.value = tag.id;
   detailLoading.value = true;
   try {
@@ -297,12 +303,16 @@ async function loadBlindboxTagSongs(tag: BlindboxTag, forceRefresh = false) {
       pagesize: 30,
       refresh: forceRefresh,
     });
+    if (seq !== detailSeq) return;
     const list = extractTracksFromResponse(res);
     playlistSongs.value = list.length > 0 ? list : tag.previewSongs;
   } catch {
+    if (seq !== detailSeq) return;
     playlistSongs.value = tag.previewSongs;
   } finally {
-    detailLoading.value = false;
+    if (seq === detailSeq) {
+      detailLoading.value = false;
+    }
   }
 }
 
@@ -321,12 +331,15 @@ function formatHistoryDateLabel(rawDate: string, fallbackTitle: string): string 
 
 function selectDailyToday() {
   if (activeDailyHistoryKey.value === 'today') return;
+  detailSeq++;
+  detailLoading.value = false;
   activeDailyHistoryKey.value = 'today';
   playlistSongs.value = todayDailySongs.value;
 }
 
 async function selectDailyHistory(item: DailyHistoryItem) {
   if (activeDailyHistoryKey.value === item.key) return;
+  const seq = ++detailSeq;
   activeDailyHistoryKey.value = item.key;
   detailLoading.value = true;
   try {
@@ -335,12 +348,16 @@ async function selectDailyHistory(item: DailyHistoryItem) {
       historyName: item.historyName,
       date: item.date,
     });
+    if (seq !== detailSeq) return;
     const list = extractTracksFromResponse(res);
     playlistSongs.value = list.length > 0 ? list : item.previewSongs;
   } catch {
+    if (seq !== detailSeq) return;
     playlistSongs.value = item.previewSongs;
   } finally {
-    detailLoading.value = false;
+    if (seq === detailSeq) {
+      detailLoading.value = false;
+    }
   }
 }
 
@@ -351,6 +368,8 @@ function refreshRecommendDetail() {
 async function loadActivePlaylistTracks(forceRefresh = false) {
   const meta = appStore.activePlaylist;
   if (!meta) return;
+  const seq = ++detailSeq;
+  const targetPage = detailPage.value;
   detailLoading.value = true;
   heroCoverErr.value = false;
   try {
@@ -359,6 +378,7 @@ async function loadActivePlaylistTracks(forceRefresh = false) {
         invoke<any>('get_daily_recommend', { refresh: forceRefresh }),
         invoke<any>('get_daily_history', { mode: 'list', historyName: null, date: null }),
       ]);
+      if (seq !== detailSeq) return;
       const todayTracks =
         todayRes.status === 'fulfilled' ? extractTracksFromResponse(todayRes.value) : [];
       todayDailySongs.value = todayTracks;
@@ -392,6 +412,7 @@ async function loadActivePlaylistTracks(forceRefresh = false) {
       detailHasMore.value = false;
     } else if (meta.kind === 'free_listen') {
       const res = await invoke<any>('get_free_listen_songs', { refresh: forceRefresh });
+      if (seq !== detailSeq) return;
       playlistSongs.value = extractTracksFromResponse(res);
       detailTotal.value = 0;
       detailHasMore.value = false;
@@ -402,6 +423,7 @@ async function loadActivePlaylistTracks(forceRefresh = false) {
         pagesize: 30,
         refresh: forceRefresh,
       });
+      if (seq !== detailSeq) return;
       playlistSongs.value = extractTracksFromResponse(res);
       detailTotal.value = 0;
       detailHasMore.value = false;
@@ -412,6 +434,7 @@ async function loadActivePlaylistTracks(forceRefresh = false) {
         pagesize: 30,
         refresh: forceRefresh,
       });
+      if (seq !== detailSeq) return;
       const rawTags: any[] = res?.data?.tag_list || [];
       const mappedTags: BlindboxTag[] = rawTags
         .map((t: any) => ({
@@ -425,7 +448,9 @@ async function loadActivePlaylistTracks(forceRefresh = false) {
       detailTotal.value = 0;
       detailHasMore.value = false;
       if (mappedTags.length > 0) {
-        await loadBlindboxTagSongs(mappedTags[0], forceRefresh);
+        const targetTag =
+          mappedTags.find((t) => t.id === activeBlindboxTagId.value) || mappedTags[0];
+        await loadBlindboxTagSongs(targetTag, forceRefresh, seq);
         return;
       } else {
         playlistSongs.value = extractTracksFromResponse(res);
@@ -436,50 +461,57 @@ async function loadActivePlaylistTracks(forceRefresh = false) {
         page: 1,
         pagesize: 300,
       });
+      if (seq !== detailSeq) return;
       playlistSongs.value = extractTracksFromResponse(res);
       detailTotal.value = 0;
       detailHasMore.value = false;
     } else if (meta.kind === 'artist' && meta.id) {
       const res = await invoke<any>('get_artist_songs', {
         authorId: meta.id,
-        page: detailPage.value,
+        page: targetPage,
         pagesize: PAGE_SIZE,
       });
+      if (seq !== detailSeq) return;
       const list = extractTracksFromResponse(res);
       const total = extractTotalCount(res);
       playlistSongs.value = list;
       detailTotal.value = total;
-      detailHasMore.value = total > 0 ? detailPage.value * PAGE_SIZE < total : list.length >= PAGE_SIZE;
+      detailHasMore.value = total > 0 ? targetPage * PAGE_SIZE < total : list.length >= PAGE_SIZE;
     } else if (meta.kind === 'album' && meta.id) {
       const res = await invoke<any>('get_album_songs', {
         albumId: meta.id,
-        page: detailPage.value,
+        page: targetPage,
         pagesize: PAGE_SIZE,
       });
+      if (seq !== detailSeq) return;
       const list = extractTracksFromResponse(res);
       const total = extractTotalCount(res);
       playlistSongs.value = list;
       detailTotal.value = total;
-      detailHasMore.value = total > 0 ? detailPage.value * PAGE_SIZE < total : list.length >= PAGE_SIZE;
+      detailHasMore.value = total > 0 ? targetPage * PAGE_SIZE < total : list.length >= PAGE_SIZE;
     } else if (meta.id) {
       const res = await invoke<any>('get_playlist_detail', {
         id: meta.id,
-        page: detailPage.value,
+        page: targetPage,
         pagesize: PAGE_SIZE,
       });
+      if (seq !== detailSeq) return;
       const list = extractTracksFromResponse(res);
       const total = extractTotalCount(res);
       playlistSongs.value = list;
       detailTotal.value = total;
-      detailHasMore.value = total > 0 ? detailPage.value * PAGE_SIZE < total : list.length >= PAGE_SIZE;
+      detailHasMore.value = total > 0 ? targetPage * PAGE_SIZE < total : list.length >= PAGE_SIZE;
     }
   } catch (err) {
+    if (seq !== detailSeq) return;
     console.warn('加载曲目列表失败:', err);
     playlistSongs.value = [];
     detailTotal.value = 0;
     detailHasMore.value = false;
   } finally {
-    detailLoading.value = false;
+    if (seq === detailSeq) {
+      detailLoading.value = false;
+    }
   }
 }
 
@@ -548,9 +580,17 @@ async function playAll() {
     const finalQueue = await resolveAllCurrentTracks();
     if (finalQueue.length > 0) {
       await playerStore.setQueue(finalQueue, 0);
+      if (
+        !filterText.value.trim() &&
+        finalQueue.length >= 300 &&
+        (detailTotal.value > 300 || isUserCloudDetail.value)
+      ) {
+        playerStore.showToast('已加载前 300 首曲目');
+      }
     }
   } catch {
     await playerStore.setQueue(filteredSongs.value, 0);
+    playerStore.showToast('网络异常，已加载当前页曲目');
   } finally {
     playAllLoading.value = false;
   }
@@ -563,9 +603,17 @@ async function appendAllToQueue() {
     const finalQueue = await resolveAllCurrentTracks();
     if (finalQueue.length > 0) {
       await playerStore.appendQueue(finalQueue);
+      if (
+        !filterText.value.trim() &&
+        finalQueue.length >= 300 &&
+        (detailTotal.value > 300 || isUserCloudDetail.value)
+      ) {
+        playerStore.showToast('已加载前 300 首曲目');
+      }
     }
   } catch {
     await playerStore.appendQueue(filteredSongs.value);
+    playerStore.showToast('网络异常，已加载当前页曲目');
   } finally {
     addQueueLoading.value = false;
   }

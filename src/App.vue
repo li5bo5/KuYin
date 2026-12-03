@@ -10,28 +10,22 @@
       <NavigationRail />
       <main class="page-content">
         <DiscoverView
-          v-if="visitedTabs.discover"
           v-show="appStore.currentTab === 'discover' && !appStore.activePlaylist"
         />
         <RankingsView
-          v-if="visitedTabs.rankings"
-          v-show="appStore.currentTab === 'rankings' && !appStore.activePlaylist"
+          v-if="appStore.currentTab === 'rankings' && !appStore.activePlaylist"
         />
         <LibraryView
-          v-if="visitedTabs.library"
-          v-show="appStore.currentTab === 'library' && !appStore.activePlaylist"
+          v-if="appStore.currentTab === 'library' && !appStore.activePlaylist"
         />
         <SearchView
-          v-if="visitedTabs.search"
-          v-show="appStore.currentTab === 'search' && !appStore.activePlaylist"
+          v-if="appStore.currentTab === 'search' && !appStore.activePlaylist"
         />
         <HistoryView
-          v-if="visitedTabs.history"
-          v-show="appStore.currentTab === 'history' && !appStore.activePlaylist"
+          v-if="appStore.currentTab === 'history' && !appStore.activePlaylist"
         />
         <SettingsView
-          v-if="visitedTabs.settings"
-          v-show="appStore.currentTab === 'settings' && !appStore.activePlaylist"
+          v-if="appStore.currentTab === 'settings' && !appStore.activePlaylist"
         />
         <PlaylistDetailView v-if="appStore.activePlaylist" />
       </main>
@@ -44,7 +38,7 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, watch, onMounted, onUnmounted } from 'vue';
+import { onMounted, onUnmounted } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { useAppStore, type NavTab } from './stores/app';
@@ -68,23 +62,7 @@ import PlaylistDetailView from './views/PlaylistDetailView.vue';
 const appStore = useAppStore();
 const playerStore = usePlayerStore();
 let unlistenTrayNav: UnlistenFn | null = null;
-
-// 按需挂载各导航页：冷启动仅加载发现页，切换至其他页面时首次挂载并保活，避免冷启动并发请求与冗余 DOM
-const visitedTabs = reactive<Record<NavTab, boolean>>({
-  discover: true,
-  rankings: false,
-  library: false,
-  search: false,
-  history: false,
-  settings: false,
-});
-
-watch(
-  () => appStore.currentTab,
-  (tab) => {
-    visitedTabs[tab] = true;
-  }
-);
+let unlistenAuthExpired: UnlistenFn | null = null;
 
 onMounted(async () => {
   await appStore.initApp();
@@ -94,6 +72,9 @@ onMounted(async () => {
       if (event.payload) {
         appStore.setTab(event.payload as NavTab);
       }
+    });
+    unlistenAuthExpired = await listen('auth-expired', () => {
+      appStore.refreshAuthProfile();
     });
     const pendingTab = await invoke<string | null>('take_pending_nav_tab');
     if (pendingTab) {
@@ -110,6 +91,10 @@ onUnmounted(() => {
   if (unlistenTrayNav) {
     unlistenTrayNav();
     unlistenTrayNav = null;
+  }
+  if (unlistenAuthExpired) {
+    unlistenAuthExpired();
+    unlistenAuthExpired = null;
   }
 });
 </script>

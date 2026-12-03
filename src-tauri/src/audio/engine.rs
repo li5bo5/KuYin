@@ -9,7 +9,7 @@ use windows::core::{IInspectable, HSTRING};
 #[cfg(windows)]
 use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
 #[cfg(windows)]
-use windows::Media::Core::MediaSource;
+use windows::Media::Core::{MediaSource, MediaSourceOpenOperationCompletedEventArgs};
 #[cfg(windows)]
 use windows::Media::Playback::{MediaPlaybackState, MediaPlayer, MediaPlayerFailedEventArgs};
 
@@ -31,11 +31,14 @@ pub struct PlaybackProgress {
 pub struct WindowsPlaybackEngine {
     #[cfg(windows)]
     player: MediaPlayer,
+    #[cfg(windows)]
+    active_source: StdMutex<Option<MediaSource>>,
     current_volume: Arc<Mutex<f64>>,
     fade_generation: Arc<AtomicU64>,
     load_generation: Arc<AtomicU64>,
     active_load_gen: Arc<AtomicU64>,
-    load_failed_msg: Arc<StdMutex<Option<String>>>,
+    opened_gen: Arc<AtomicU64>,
+    load_failed_msg: Arc<StdMutex<Option<(u64, String)>>>,
 }
 
 struct LoadingFlagGuard<'a> {
@@ -73,10 +76,12 @@ impl WindowsPlaybackEngine {
 
             Ok(Self {
                 player,
+                active_source: StdMutex::new(None),
                 current_volume: Arc::new(Mutex::new(1.0)),
                 fade_generation: Arc::new(AtomicU64::new(0)),
                 load_generation: Arc::new(AtomicU64::new(0)),
                 active_load_gen: Arc::new(AtomicU64::new(0)),
+                opened_gen: Arc::new(AtomicU64::new(0)),
                 load_failed_msg: Arc::new(StdMutex::new(None)),
             })
         }
@@ -107,6 +112,7 @@ impl WindowsPlaybackEngine {
 
             let tx_failed = tx;
             let active_gen = Arc::clone(&self.active_load_gen);
+            let opened_gen_fail = Arc::clone(&self.opened_gen);
             let failed_slot = Arc::clone(&self.load_failed_msg);
             self.player
                 .MediaFailed(
@@ -117,9 +123,14 @@ impl WindowsPlaybackEngine {
                                 .and_then(|a| a.ErrorMessage().ok())
                                 .map(|h| h.to_string())
                                 .unwrap_or_else(|| "音频流加载或解码失败".to_string());
-                            if active_gen.load(Ordering::SeqCst) != 0 {
-                                if let Ok(mut slot) = failed_slot.lock() {
-                                    *slot = Some(msg);
+                            let gen = active_gen.load(Ordering::SeqCst);
+                            if gen != 0 {
+                                // 仅当当前代次的 MediaSource 已成功打开后的解码期失败才归属本代次，
+                                // 彻底阻断旧源被 SetSource 替换瞬间异步抛出的连接中止事件跨代污染
+                                if opened_gen_fail.load(Ordering::SeqCst) == gen {
+                                    if let Ok(mut slot) = failed_slot.lock() {
+                                        *slot = Some((gen, msg));
+                                    }
                                 }
                             } else {
                                 let _ = tx_failed.send(EngineEvent::MediaFailed(msg));
@@ -139,7 +150,7 @@ impl WindowsPlaybackEngine {
         }
     }
 
-    /// 加载网络音频流并同步等待流容器就绪（捕获异步连接期 HTTP 403/404 或解码失败，确保外层重试状态机精准感知）
+    /// 加载网络音频流并同步等待流容器就绪（实例级 MediaSource 代次隔离，杜绝快速连切跨代误判）
     pub async fn load_uri_and_verify(
         &self,
         url: &str,
@@ -148,11 +159,16 @@ impl WindowsPlaybackEngine {
     ) -> Result<(), String> {
         #[cfg(windows)]
         {
-            if let Ok(mut slot) = self.load_failed_msg.lock() {
-                *slot = None;
+            // 先显式关闭上一首活跃 MediaSource，及时释放底层网络连接与解码句柄
+            if let Ok(mut prev_guard) = self.active_source.lock() {
+                if let Some(old_src) = prev_guard.take() {
+                    let _ = old_src.Close();
+                }
             }
+
             let my_gen = self.load_generation.fetch_add(1, Ordering::SeqCst) + 1;
             self.active_load_gen.store(my_gen, Ordering::SeqCst);
+            self.opened_gen.store(0, Ordering::SeqCst);
             let _guard = LoadingFlagGuard {
                 active_load_gen: &self.active_load_gen,
                 my_gen,
@@ -163,11 +179,49 @@ impl WindowsPlaybackEngine {
             let source = MediaSource::CreateFromUri(&win_uri)
                 .map_err(|e| format!("创建 MediaSource 失败: {e:?}"))?;
 
+            // 直接在当前 MediaSource 实例上绑定 OpenOperationCompleted，按值捕获专属 my_gen
+            let open_gen_cb = Arc::clone(&self.opened_gen);
+            let fail_slot_cb = Arc::clone(&self.load_failed_msg);
+            let _ = source.OpenOperationCompleted(
+                &TypedEventHandler::<MediaSource, MediaSourceOpenOperationCompletedEventArgs>::new(
+                    move |_src, args| {
+                        let open_err = args.as_ref().and_then(|a| a.Error().ok());
+                        if let Some(err) = open_err {
+                            let hr = err
+                                .ExtendedError()
+                                .map(|h| format!("0x{:08X}", h.0 as u32))
+                                .unwrap_or_else(|_| "unknown".to_string());
+                            if let Ok(mut slot) = fail_slot_cb.lock() {
+                                *slot = Some((my_gen, format!("音频源打开失败 (HRESULT {hr})")));
+                            }
+                        } else {
+                            open_gen_cb.store(my_gen, Ordering::SeqCst);
+                        }
+                        Ok(())
+                    },
+                ),
+            );
+
+            let _ = self.player.SetAutoPlay(auto_play);
+            if !auto_play {
+                self.fade_generation.fetch_add(1, Ordering::SeqCst);
+                let _ = self.player.SetVolume(0.0);
+            }
+
+            if let Ok(mut slot) = self.load_failed_msg.lock() {
+                *slot = None;
+            }
+            if let Ok(mut guard) = self.active_source.lock() {
+                *guard = Some(source.clone());
+            }
+
             self.player
                 .SetSource(&source)
                 .map_err(|e| format!("设置音频源失败: {e:?}"))?;
 
-            self.play().await?;
+            if auto_play {
+                self.play().await?;
+            }
 
             let mut buffering_ticks = 0u32;
             for _ in 0..100 {
@@ -178,15 +232,29 @@ impl WindowsPlaybackEngine {
                 }
 
                 if let Ok(mut slot) = self.load_failed_msg.lock() {
-                    if let Some(err_msg) = slot.take() {
-                        return Err(err_msg);
+                    if matches!(slot.as_ref(), Some((g, _)) if *g == my_gen) {
+                        if let Some((_, err_msg)) = slot.take() {
+                            return Err(err_msg);
+                        }
                     }
+                }
+
+                let is_this_opened = self.opened_gen.load(Ordering::SeqCst) == my_gen;
+                if !auto_play && is_this_opened {
+                    let _ = self.player.Pause();
+                    return Ok(());
                 }
 
                 if let Ok(session) = self.player.PlaybackSession() {
                     let state = session.PlaybackState().unwrap_or(MediaPlaybackState::None);
                     match state {
-                        MediaPlaybackState::Playing | MediaPlaybackState::Paused => {
+                        MediaPlaybackState::Playing => {
+                            if !auto_play {
+                                let _ = self.player.Pause();
+                            }
+                            return Ok(());
+                        }
+                        MediaPlaybackState::Paused if is_this_opened => {
                             if !auto_play {
                                 let _ = self.player.Pause();
                             }
@@ -216,8 +284,10 @@ impl WindowsPlaybackEngine {
             }
 
             if let Ok(mut slot) = self.load_failed_msg.lock() {
-                if let Some(err_msg) = slot.take() {
-                    return Err(err_msg);
+                if matches!(slot.as_ref(), Some((g, _)) if *g == my_gen) {
+                    if let Some((_, err_msg)) = slot.take() {
+                        return Err(err_msg);
+                    }
                 }
             }
             Err("音频流连接打开超时".to_string())

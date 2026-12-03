@@ -11,12 +11,12 @@
           刷新列表
         </button>
         <button
-          class="fluent-btn"
+          :class="['fluent-btn', { 'danger-confirm': confirmClear }]"
           :disabled="historySongs.length === 0"
-          @click="handleClearHistory"
+          @click="handleClearHistoryClick"
         >
           <SvgIcon name="trash" :size="14" />
-          清空历史
+          {{ confirmClear ? '确认清空？' : '清空历史' }}
         </button>
         <button
           class="fluent-btn fluent-btn-primary"
@@ -53,7 +53,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, onMounted } from 'vue';
+import { ref, watch, onMounted, onUnmounted } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import VirtualSongList from '../components/VirtualSongList.vue';
 import SvgIcon from '../components/SvgIcon.vue';
@@ -65,6 +65,16 @@ const appStore = useAppStore();
 const playerStore = usePlayerStore();
 const historySongs = ref<Track[]>([]);
 const loading = ref(true);
+const confirmClear = ref(false);
+let clearTimer: number | null = null;
+
+function resetClearConfirm() {
+  confirmClear.value = false;
+  if (clearTimer !== null) {
+    clearTimeout(clearTimer);
+    clearTimer = null;
+  }
+}
 
 async function loadHistory() {
   loading.value = true;
@@ -86,7 +96,16 @@ async function loadHistory() {
   }
 }
 
-async function handleClearHistory() {
+async function handleClearHistoryClick() {
+  if (!confirmClear.value) {
+    confirmClear.value = true;
+    clearTimer = window.setTimeout(() => {
+      confirmClear.value = false;
+      clearTimer = null;
+    }, 3000);
+    return;
+  }
+  resetClearConfirm();
   try {
     await invoke('clear_history');
     historySongs.value = [];
@@ -120,6 +139,10 @@ watch(
 onMounted(() => {
   loadHistory();
 });
+
+onUnmounted(() => {
+  resetClearConfirm();
+});
 </script>
 
 <style scoped>
@@ -141,6 +164,12 @@ onMounted(() => {
 .header-actions {
   display: flex;
   gap: 8px;
+}
+
+.danger-confirm {
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.45);
+  background: rgba(220, 38, 38, 0.1);
 }
 
 .view-title {

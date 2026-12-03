@@ -95,6 +95,7 @@ const loading = ref(true);
 const songsLoading = ref(false);
 const playAllLoading = ref(false);
 const addQueueLoading = ref(false);
+let rankSeq = 0;
 
 async function loadRanks(forceRefresh = false) {
   loading.value = true;
@@ -128,14 +129,18 @@ async function syncRankings() {
 }
 
 async function fetchRankSongs() {
-  if (!currentRankId.value) return;
+  const targetRankId = currentRankId.value;
+  if (!targetRankId) return;
+  const seq = ++rankSeq;
+  const targetPage = songPage.value;
   songsLoading.value = true;
   try {
     const res = await invoke<any>('get_ranking_songs', {
-      rankId: currentRankId.value,
-      page: songPage.value,
+      rankId: targetRankId,
+      page: targetPage,
       pagesize: PAGE_SIZE,
     });
+    if (seq !== rankSeq) return;
     const list = extractTracksFromResponse(res);
     const d = res?.data ?? res;
     const total = Number(d?.total ?? d?.count ?? d?.total_count ?? res?.total ?? 0);
@@ -143,15 +148,18 @@ async function fetchRankSongs() {
     songTotal.value = Number.isFinite(total) && total > 0 ? total : 0;
     songHasMore.value =
       songTotal.value > 0
-        ? songPage.value * PAGE_SIZE < songTotal.value
+        ? targetPage * PAGE_SIZE < songTotal.value
         : list.length >= PAGE_SIZE;
   } catch (err) {
+    if (seq !== rankSeq) return;
     console.warn('拉取榜单歌曲失败:', err);
     songs.value = [];
     songTotal.value = 0;
     songHasMore.value = false;
   } finally {
-    songsLoading.value = false;
+    if (seq === rankSeq) {
+      songsLoading.value = false;
+    }
   }
 }
 
@@ -194,6 +202,9 @@ async function playWholeRank() {
     if (currentRankId.value !== rankId) return;
     if (all.length > 0) {
       await playerStore.setQueue(all, 0);
+      if (all.length >= 300 && songTotal.value > 300) {
+        playerStore.showToast('已加载前 300 首曲目');
+      }
     } else {
       playerStore.showToast('未获取到榜单曲目');
     }
@@ -214,6 +225,9 @@ async function appendWholeRank() {
     if (currentRankId.value !== rankId) return;
     if (all.length > 0) {
       await playerStore.appendQueue(all);
+      if (all.length >= 300 && songTotal.value > 300) {
+        playerStore.showToast('已加载前 300 首曲目');
+      }
     } else {
       playerStore.showToast('未获取到榜单曲目');
     }

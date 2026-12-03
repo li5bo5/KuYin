@@ -8,12 +8,12 @@
         </div>
         <div class="header-actions">
           <button
-            class="fluent-btn"
+            :class="['fluent-btn', { 'danger-confirm': confirmClear }]"
             :disabled="playerStore.queueTracks.length === 0"
-            @click="playerStore.clearQueue"
+            @click="handleClearClick"
           >
             <SvgIcon name="trash" :size="14" />
-            清空队列
+            {{ confirmClear ? '确认清空？' : '清空队列' }}
           </button>
         </div>
       </div>
@@ -78,13 +78,15 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue';
+import { ref, computed, watch, onUnmounted } from 'vue';
 import { usePlayerStore } from '../stores/player';
 import SvgIcon from './SvgIcon.vue';
 
 const playerStore = usePlayerStore();
 const PAGE_SIZE = 20;
 const page = ref(1);
+const confirmClear = ref(false);
+let clearTimer: number | null = null;
 
 const totalPages = computed(() =>
   Math.max(1, Math.ceil(playerStore.queueTracks.length / PAGE_SIZE))
@@ -93,6 +95,27 @@ const pageStart = computed(() => (page.value - 1) * PAGE_SIZE);
 const pagedQueueItems = computed(() =>
   playerStore.queueTracks.slice(pageStart.value, pageStart.value + PAGE_SIZE)
 );
+
+function resetClearConfirm() {
+  confirmClear.value = false;
+  if (clearTimer !== null) {
+    clearTimeout(clearTimer);
+    clearTimer = null;
+  }
+}
+
+async function handleClearClick() {
+  if (!confirmClear.value) {
+    confirmClear.value = true;
+    clearTimer = window.setTimeout(() => {
+      confirmClear.value = false;
+      clearTimer = null;
+    }, 3000);
+    return;
+  }
+  resetClearConfirm();
+  await playerStore.clearQueue();
+}
 
 watch(totalPages, (tp) => {
   if (page.value > tp) {
@@ -103,11 +126,28 @@ watch(totalPages, (tp) => {
 watch(
   () => playerStore.showQueue,
   (shown) => {
-    if (shown && playerStore.currentIndex !== null) {
-      page.value = Math.floor(playerStore.currentIndex / PAGE_SIZE) + 1;
+    if (shown) {
+      if (playerStore.currentIndex !== null) {
+        page.value = Math.floor(playerStore.currentIndex / PAGE_SIZE) + 1;
+      }
+    } else {
+      resetClearConfirm();
     }
   }
 );
+
+watch(
+  () => playerStore.queueCount,
+  () => {
+    if (playerStore.showQueue) {
+      playerStore.refreshQueue();
+    }
+  }
+);
+
+onUnmounted(() => {
+  resetClearConfirm();
+});
 </script>
 
 <style scoped>
@@ -156,6 +196,12 @@ watch(
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.danger-confirm {
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.45);
+  background: rgba(220, 38, 38, 0.1);
 }
 
 .empty-queue {

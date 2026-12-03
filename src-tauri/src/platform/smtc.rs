@@ -128,7 +128,7 @@ impl SmtcManager {
             }
             let lnk_path = programs_dir.join("酷音 KuYin.lnk");
 
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let res: Result<(), String> = (|| {
                 let shell_link: IShellLinkW =
                     CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
@@ -159,7 +159,9 @@ impl SmtcManager {
             if let Err(err) = res {
                 log_warn(&format!("同步 SMTC 开始菜单快捷方式标识失败: {err}"));
             }
-            CoUninitialize();
+            if hr.is_ok() {
+                CoUninitialize();
+            }
         }
     }
 

@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
-use tauri::{PhysicalPosition, PhysicalSize, WebviewWindow};
+use std::sync::Mutex as StdMutex;
+use tauri::{LogicalSize, PhysicalPosition, PhysicalSize, WebviewWindow};
 
 use crate::storage::{log_warn, Database};
+
+static LAST_NORMAL_BOUNDS: StdMutex<Option<SavedWindowBounds>> = StdMutex::new(None);
 
 #[cfg(windows)]
 use windows::core::PCWSTR;
@@ -9,7 +12,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
 #[cfg(windows)]
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE,
 };
 #[cfg(windows)]
@@ -126,8 +129,8 @@ mod wv2_suspend {
 pub struct WindowManager;
 
 impl WindowManager {
-    /// 启用 Win11 DWM 原生 Mica 云母材质并同步深浅色沉浸式边框
-    pub fn apply_win11_mica(window: &WebviewWindow, is_dark: bool) {
+    /// 应用 Win11 原生深浅色沉浸式边框、无锯齿窗口圆角阴影与内嵌高清窗口图标
+    pub fn apply_win11_window_style(window: &WebviewWindow, is_dark: bool) {
         #[cfg(windows)]
         {
             if let Ok(hwnd) = window.hwnd() {
@@ -141,22 +144,13 @@ impl WindowManager {
                         std::mem::size_of::<u32>() as u32,
                     );
 
-                    // 启用 Win11 DWM 原生无锯齿窗口圆角与阴影（无需开启 WebView2 透明通道，杜绝失焦透底）
+                    // 启用 Win11 DWM 原生无锯齿窗口圆角与阴影（Fluent 实色窗口，无需 DWM 云母合成开销）
                     let corner_pref = DWMWCP_ROUND;
                     let _ = DwmSetWindowAttribute(
                         raw_hwnd,
                         DWMWA_WINDOW_CORNER_PREFERENCE,
                         &corner_pref as *const _ as _,
                         std::mem::size_of_val(&corner_pref) as u32,
-                    );
-
-                    // 2 = DWMSBT_MAINWINDOW (Mica)
-                    let backdrop_type: u32 = 2;
-                    let _ = DwmSetWindowAttribute(
-                        raw_hwnd,
-                        DWMWA_SYSTEMBACKDROP_TYPE,
-                        &backdrop_type as *const _ as _,
-                        std::mem::size_of::<u32>() as u32,
                     );
 
                     // 直接从可执行文件内嵌资源 (ID 32512) 加载原生大小图标并绑定至窗口 HWND，
@@ -209,15 +203,53 @@ impl WindowManager {
         }
     }
 
-    /// 保存当前标准窗口坐标与尺寸至 SQLite（忽略最小化或紧凑 Mini 状态，保留最大化标记）
+    /// 窗口处于标准态时实时在内存中缓存最新坐标（零写盘，用于最小化后直接关闭到托盘时兜底保存）
+    pub fn cache_live_window_bounds(window: &WebviewWindow) {
+        if window.is_minimized().unwrap_or(false) || window.is_maximized().unwrap_or(false) {
+            return;
+        }
+        let Ok(pos) = window.outer_position() else {
+            return;
+        };
+        let Ok(size) = window.inner_size() else {
+            return;
+        };
+        if size.width < 600 || size.height < 400 {
+            return;
+        }
+        let bounds = SavedWindowBounds {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+            is_maximized: false,
+        };
+        if let Ok(mut guard) = LAST_NORMAL_BOUNDS.lock() {
+            *guard = Some(bounds);
+        }
+    }
+
+    /// 保存当前标准窗口坐标与尺寸至 SQLite（最小化状态自动回退最近一次有效坐标，保留最大化标记）
     pub fn save_window_bounds(window: &WebviewWindow, db: &Database) {
         if window.is_minimized().unwrap_or(false) {
+            if let Ok(guard) = LAST_NORMAL_BOUNDS.lock() {
+                if let Some(cached) = *guard {
+                    if let Ok(json_str) = serde_json::to_string(&cached) {
+                        let _ = db.set_setting("window_bounds", &json_str);
+                    }
+                }
+            }
             return;
         }
         if window.is_maximized().unwrap_or(false) {
-            let mut prev = db
-                .get_setting("window_bounds")
-                .and_then(|s| serde_json::from_str::<SavedWindowBounds>(&s).ok())
+            let mut prev = LAST_NORMAL_BOUNDS
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .or_else(|| {
+                    db.get_setting("window_bounds")
+                        .and_then(|s| serde_json::from_str::<SavedWindowBounds>(&s).ok())
+                })
                 .unwrap_or(SavedWindowBounds {
                     x: 160,
                     y: 100,
@@ -239,7 +271,6 @@ impl WindowManager {
             return;
         };
 
-        // Mini 模式尺寸不覆盖主窗口标准尺寸记忆
         if size.width < 600 || size.height < 400 {
             return;
         }
@@ -251,12 +282,15 @@ impl WindowManager {
             height: size.height,
             is_maximized: false,
         };
+        if let Ok(mut guard) = LAST_NORMAL_BOUNDS.lock() {
+            *guard = Some(bounds);
+        }
         if let Ok(json_str) = serde_json::to_string(&bounds) {
             let _ = db.set_setting("window_bounds", &json_str);
         }
     }
 
-    /// 恢复窗口坐标并校验多显示器与高 DPI 边界（架构红线四.2：拔出副屏越界时自动居中主屏）
+    /// 恢复窗口坐标并校验多显示器与高 DPI 边界（架构红线四.2：拔出副屏越界时按逻辑尺寸居中主屏）
     pub fn restore_window_bounds(window: &WebviewWindow, db: &Database) {
         let Some(raw_json) = db.get_setting("window_bounds") else {
             return;
@@ -272,9 +306,15 @@ impl WindowManager {
         if Self::is_bounds_on_valid_workarea(&bounds) {
             let _ = window.set_size(PhysicalSize::new(bounds.width, bounds.height));
             let _ = window.set_position(PhysicalPosition::new(bounds.x, bounds.y));
+            if let Ok(mut guard) = LAST_NORMAL_BOUNDS.lock() {
+                *guard = Some(SavedWindowBounds {
+                    is_maximized: false,
+                    ..bounds
+                });
+            }
         } else {
-            log_warn("检测到历史窗口坐标超出当前有效显示器工作区，已自动居中回主屏幕");
-            let _ = window.set_size(PhysicalSize::new(1020, 690));
+            log_warn("检测到历史窗口坐标超出当前有效显示器工作区，已自动按标准逻辑尺寸居中回主屏幕");
+            let _ = window.set_size(LogicalSize::new(1020.0, 690.0));
             let _ = window.center();
         }
 

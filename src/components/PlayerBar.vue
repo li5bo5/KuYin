@@ -178,6 +178,8 @@ const dragProgressRatio = ref(0);
 const isDraggingVol = ref(false);
 const dragVolRatio = ref(1);
 let volRafPending = false;
+let wheelRafPending = false;
+let wheelPendingVol: number | null = null;
 
 watch(
   () => playerStore.safeCoverUrl,
@@ -287,11 +289,22 @@ async function handleLikeCurrent() {
 
 function handleWheelVolume(e: WheelEvent) {
   const delta = e.deltaY < 0 ? 0.05 : -0.05;
-  const next = Math.max(0, Math.min(1, playerStore.volume + delta));
+  const base = wheelPendingVol !== null ? wheelPendingVol : playerStore.volume;
+  const next = Math.max(0, Math.min(1, Math.round((base + delta) * 100) / 100));
+  wheelPendingVol = next;
   if (next > 0) {
     previousVolume.value = next;
   }
-  playerStore.setVolume(next);
+  if (wheelRafPending) return;
+  wheelRafPending = true;
+  requestAnimationFrame(() => {
+    wheelRafPending = false;
+    const target = wheelPendingVol;
+    wheelPendingVol = null;
+    if (target !== null) {
+      playerStore.setVolume(target);
+    }
+  });
 }
 
 function toggleMute() {

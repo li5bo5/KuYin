@@ -80,6 +80,13 @@
   -webkit-user-select: none;
 }
 
+input,
+textarea,
+.fluent-input {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 html, body, #app {
   width: 100%;
   height: 100%;

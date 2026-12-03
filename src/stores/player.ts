@@ -269,24 +269,40 @@ export const usePlayerStore = defineStore('player', {
     },
 
     async seek(positionMs: number) {
-      await invoke('seek', { positionMs });
-      await this.fetchSnapshot();
+      try {
+        await invoke('seek', { positionMs });
+        await this.fetchSnapshot();
+      } catch (err: any) {
+        this.showToast(String(err));
+      }
     },
 
     async setVolume(volume: number) {
-      await invoke('set_volume', { volume: Math.max(0, Math.min(1, volume)) });
-      await this.fetchSnapshot();
+      try {
+        await invoke('set_volume', { volume: Math.max(0, Math.min(1, volume)) });
+        await this.fetchSnapshot();
+      } catch (err: any) {
+        this.showToast(String(err));
+      }
     },
 
     async setMode(mode: PlaybackMode) {
-      await invoke('set_mode', { mode });
-      await this.fetchSnapshot();
+      try {
+        await invoke('set_mode', { mode });
+        await this.fetchSnapshot();
+      } catch (err: any) {
+        this.showToast(String(err));
+      }
     },
 
     async setQuality(quality: string) {
-      await invoke('set_quality', { quality });
-      await this.fetchSnapshot();
-      this.showToast(`首选音质已切换为 ${quality === 'flac' ? '无损 FLAC' : quality + 'K'}`);
+      try {
+        await invoke('set_quality', { quality });
+        await this.fetchSnapshot();
+        this.showToast(`首选音质已切换为 ${quality === 'flac' ? '无损 FLAC' : quality + 'K'}`);
+      } catch (err: any) {
+        this.showToast(String(err));
+      }
     },
 
     async playSong(track: Track) {
@@ -319,10 +335,14 @@ export const usePlayerStore = defineStore('player', {
     },
 
     async insertNext(track: Track) {
-      await invoke('insert_next_queue', { track });
-      await this.fetchSnapshot();
-      if (this.showQueue) await this.refreshQueue();
-      this.showToast(`已添加到下一首播放：${track.name}`);
+      try {
+        await invoke('insert_next_queue', { track });
+        await this.fetchSnapshot();
+        if (this.showQueue) await this.refreshQueue();
+        this.showToast(`已添加到下一首播放：${track.name}`);
+      } catch (err: any) {
+        this.showToast(String(err));
+      }
     },
 
     async appendSong(track: Track) {
@@ -342,28 +362,40 @@ export const usePlayerStore = defineStore('player', {
         const count = await invoke<number>('append_queue', { tracks });
         await this.fetchSnapshot();
         if (this.showQueue) await this.refreshQueue();
-        this.showToast(`已添加 ${count || tracks.length} 首`);
+        this.showToast(count > 0 ? `已添加 ${count} 首` : '所选歌曲已在队列中');
       } catch (err: any) {
         this.showToast(String(err));
       }
     },
 
     async removeFromQueue(index: number) {
-      await invoke('remove_from_queue', { index });
-      await this.refreshQueue();
-      await this.fetchSnapshot();
+      try {
+        await invoke('remove_from_queue', { index });
+        await this.refreshQueue();
+        await this.fetchSnapshot();
+      } catch (err: any) {
+        this.showToast(String(err));
+      }
     },
 
     async moveQueueItem(from: number, to: number) {
-      await invoke('move_queue_item', { from, to });
-      await this.refreshQueue();
-      await this.fetchSnapshot();
+      try {
+        await invoke('move_queue_item', { from, to });
+        await this.refreshQueue();
+        await this.fetchSnapshot();
+      } catch (err: any) {
+        this.showToast(String(err));
+      }
     },
 
     async clearQueue() {
-      await invoke('clear_queue');
-      this.queueTracks = [];
-      await this.fetchSnapshot();
+      try {
+        await invoke('clear_queue');
+        this.queueTracks = [];
+        await this.fetchSnapshot();
+      } catch (err: any) {
+        this.showToast(String(err));
+      }
     },
 
     toggleLyrics() {

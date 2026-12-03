@@ -82,6 +82,7 @@ impl ShortcutManager {
                             {
                                 let state = h.state::<AppState>();
                                 WindowManager::save_window_bounds(&win, &state.db);
+                                crate::reset_window_minimized_flag();
                                 let _ = win.destroy();
                                 return;
                             }
@@ -93,12 +94,7 @@ impl ShortcutManager {
                             let state = h.state::<AppState>();
                             match act.as_str() {
                                 "play_pause" => {
-                                    let snap = state.coordinator.get_snapshot().await;
-                                    if snap.is_playing {
-                                        let _ = state.coordinator.pause().await;
-                                    } else {
-                                        let _ = state.coordinator.resume_or_play().await;
-                                    }
+                                    let _ = state.coordinator.toggle_play_pause().await;
                                 }
                                 "next" => {
                                     let _ = state.coordinator.next().await;

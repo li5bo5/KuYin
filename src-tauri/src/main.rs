@@ -13,19 +13,61 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 
 use audio::{AudioDeviceInfo, DeviceManager, WindowsPlaybackEngine};
-use kugou::KugouClient;
+use kugou::{GatewayEvent, KugouClient};
 use platform::{ShortcutConfig, ShortcutManager, TrayManager, WindowManager};
 use player::{FmConfigPayload, PlaybackCoordinator, PlaybackMode, PlayerSnapshot, Track};
-use storage::{get_log_dir, init_logger, log_info, log_warn, BackupManager, Database};
+use storage::{get_log_dir, init_logger, log_error, log_info, log_warn, BackupManager, Database};
 
 /// 控制进程是否允许真正退出的全局原子门禁（防止关闭窗口销毁 WebView2 时误退出后台宿主）
 pub static ALLOW_APP_EXIT: AtomicBool = AtomicBool::new(false);
 static WINDOW_MINIMIZED_FLAG: AtomicBool = AtomicBool::new(false);
+static STORAGE_FALLBACK_WARN: AtomicBool = AtomicBool::new(false);
 
-/// 解析当前应应用的深浅色状态（支持跟随 Windows 系统主题同步至托盘菜单与 Mica 材质）
+pub fn reset_window_minimized_flag() {
+    WINDOW_MINIMIZED_FLAG.store(false, Ordering::SeqCst);
+}
+
+fn fatal_startup_dialog(title: &str, detail: &str) -> ! {
+    log_error(&format!("{title}: {detail}"));
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::{HSTRING, PCWSTR};
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let caption = HSTRING::from(title);
+        let text = HSTRING::from(detail);
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+    std::process::exit(1);
+}
+
+fn copy_db_cleanly(src_db: &std::path::Path, dst_db: &std::path::Path) -> Result<(), String> {
+    let wal = PathBuf::from(format!("{}-wal", dst_db.display()));
+    let shm = PathBuf::from(format!("{}-shm", dst_db.display()));
+    let _ = std::fs::remove_file(&wal);
+    let _ = std::fs::remove_file(&shm);
+    std::fs::copy(src_db, dst_db)
+        .map_err(|e| format!("复制数据库至目标目录失败: {e:?}"))?;
+    Ok(())
+}
+
+fn effective_storage_dir(state: &AppState) -> PathBuf {
+    state
+        .pending_migration_dir
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| state.storage_dir.clone())
+}
+
+/// 解析当前应应用的深浅色状态（支持跟随 Windows 系统主题同步至托盘菜单与 Fluent 边框）
 pub fn resolve_is_dark(db: &Database) -> bool {
     match db.get_setting("theme").as_deref() {
         Some("dark") => true,
@@ -35,7 +77,7 @@ pub fn resolve_is_dark(db: &Database) -> bool {
     }
 }
 
-/// 统一应用退出清理流程：保存窗口坐标、落盘快照、回收 WAL 日志并清理过期临时缓存
+/// 统一应用退出清理流程：保存窗口坐标、落盘快照、回收 WAL 日志、同步待迁移目录并清理过期临时缓存
 pub async fn graceful_exit_app(app: AppHandle) {
     let state = app.state::<AppState>();
     if let Some(win) = app.get_webview_window("main") {
@@ -43,6 +85,30 @@ pub async fn graceful_exit_app(app: AppHandle) {
     }
     state.coordinator.persist_snapshot_now().await;
     state.db.checkpoint_wal();
+
+    // 若本会话内曾更改存储目录，在最终 checkpoint 后将最新数据库完整同步至目标目录，杜绝退出前写入丢失
+    let pending_target = state
+        .pending_migration_dir
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    if let Some(target_dir) = pending_target {
+        let src_db = state.storage_dir.join("kuyin.db");
+        let dst_db = target_dir.join("kuyin.db");
+        if src_db != dst_db && src_db.exists() {
+            match copy_db_cleanly(&src_db, &dst_db) {
+                Ok(()) => {
+                    let marker = app_data_dir_fallback().join("storage_migrate_from.txt");
+                    let _ = std::fs::remove_file(marker);
+                    log_info(&format!("退出收尾已同步最新数据库至新目录: {}", target_dir.display()));
+                }
+                Err(e) => {
+                    log_warn(&format!("退出收尾同步迁移数据库失败（将在下次启动自动续迁）: {e}"));
+                }
+            }
+        }
+    }
+
     let dir = state.storage_dir.clone();
     let _ = tokio::task::spawn_blocking(move || purge_webview_temp_cache(&dir, 3 * 86_400)).await;
     ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
@@ -55,6 +121,7 @@ pub struct AppState {
     pub db: Arc<Database>,
     pub storage_dir: PathBuf,
     pub pending_nav_tab: std::sync::Mutex<Option<String>>,
+    pub pending_migration_dir: std::sync::Mutex<Option<PathBuf>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -692,6 +759,12 @@ async fn frontend_ready(app: AppHandle) -> Result<(), String> {
         let _ = win.show();
         let _ = win.set_focus();
     }
+    if STORAGE_FALLBACK_WARN.swap(false, Ordering::SeqCst) {
+        let _ = app.emit(
+            "player-toast",
+            "自定义缓存目录当前不可访问（如外置磁盘未连接），已临时回退至默认目录".to_string(),
+        );
+    }
     Ok(())
 }
 
@@ -713,7 +786,7 @@ async fn set_theme(
         .db
         .set_setting("theme_resolved_dark", if is_dark { "1" } else { "0" });
     if let Some(win) = app.get_webview_window("main") {
-        WindowManager::apply_win11_mica(&win, is_dark);
+        WindowManager::apply_win11_window_style(&win, is_dark);
     }
     Ok(())
 }
@@ -737,7 +810,7 @@ async fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettingsPaylo
         .get_setting("auto_pause_on_other_audio")
         .map(|v| v != "0")
         .unwrap_or(true);
-    let storage_dir = state.storage_dir.display().to_string();
+    let storage_dir = effective_storage_dir(&state).display().to_string();
     let shortcuts = ShortcutManager::load_config(&state.db);
 
     Ok(AppSettingsPayload {
@@ -778,6 +851,7 @@ async fn close_main_window(app: AppHandle, state: State<'_, AppState>) -> Result
         graceful_exit_app(app).await;
     } else if let Some(win) = app.get_webview_window("main") {
         WindowManager::save_window_bounds(&win, &state.db);
+        reset_window_minimized_flag();
         log_info("触发第 2 级托盘休眠：执行 window.destroy() 彻底销毁 WebView2 进程组");
         let _ = win.destroy();
     }
@@ -798,7 +872,7 @@ async fn pick_storage_folder() -> Result<Option<String>, String> {
                 SIGDN_FILESYSPATH,
             };
 
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let result = (|| -> Option<String> {
                 let dialog: IFileOpenDialog =
                     CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -815,7 +889,9 @@ async fn pick_storage_folder() -> Result<Option<String>, String> {
                 CoTaskMemFree(Some(pwstr.0 as _));
                 path_str
             })();
-            CoUninitialize();
+            if hr.is_ok() {
+                CoUninitialize();
+            }
             Ok(result)
         }
         #[cfg(not(windows))]
@@ -837,18 +913,41 @@ async fn set_storage_dir(new_dir: String, state: State<'_, AppState>) -> Result<
     std::fs::create_dir_all(&target_dir)
         .map_err(|e| format!("创建目标缓存目录失败: {e:?}"))?;
 
-    // 先将最新播放快照写入当前数据库并合并 WAL，随后再安全迁移至新目录
+    // 先验证目标目录可写性（避免只读/权限不足目录写入空指针）
+    let probe_file = target_dir.join(".kuyin_write_probe.tmp");
+    std::fs::write(&probe_file, b"ok")
+        .map_err(|e| format!("目标目录不可写，已取消迁移: {e:?}"))?;
+    let _ = std::fs::remove_file(&probe_file);
+
+    // 先将最新播放快照写入当前数据库并合并 WAL，随后严格校验复制到新目录的结果
     state.coordinator.persist_snapshot_now().await;
     state.db.checkpoint_wal();
 
     let current_db = state.storage_dir.join("kuyin.db");
     let target_db = target_dir.join("kuyin.db");
-    if current_db != target_db && current_db.exists() {
-        let _ = std::fs::copy(&current_db, &target_db);
+    let need_migrate = current_db != target_db && current_db.exists();
+    if need_migrate {
+        copy_db_cleanly(&current_db, &target_db)?;
     }
 
     let bootstrap_dir = app_data_dir_fallback();
-    let _ = std::fs::create_dir_all(&bootstrap_dir);
+    std::fs::create_dir_all(&bootstrap_dir)
+        .map_err(|e| format!("创建引导配置目录失败: {e:?}"))?;
+
+    // 记录待续迁源目录标记（退出或下次重启自动再同步本会话新增数据，杜绝双写窗口丢数据）；若改回原目录则清理残留标记
+    let migrate_marker = bootstrap_dir.join("storage_migrate_from.txt");
+    if need_migrate {
+        let _ = std::fs::write(&migrate_marker, state.storage_dir.display().to_string());
+        if let Ok(mut guard) = state.pending_migration_dir.lock() {
+            *guard = Some(target_dir.clone());
+        }
+    } else {
+        let _ = std::fs::remove_file(&migrate_marker);
+        if let Ok(mut guard) = state.pending_migration_dir.lock() {
+            *guard = None;
+        }
+    }
+
     let pointer_file = bootstrap_dir.join("storage_path.txt");
     std::fs::write(&pointer_file, target_dir.display().to_string())
         .map_err(|e| format!("写入自定义缓存路径配置失败: {e:?}"))?;
@@ -862,7 +961,7 @@ async fn set_storage_dir(new_dir: String, state: State<'_, AppState>) -> Result<
 
 #[tauri::command]
 async fn open_storage_folder(state: State<'_, AppState>) -> Result<String, String> {
-    let dir = state.storage_dir.clone();
+    let dir = effective_storage_dir(&state);
     let _ = std::fs::create_dir_all(&dir);
     #[cfg(windows)]
     {
@@ -1019,11 +1118,16 @@ fn main() {
     // 2. 数据库完整性自检与 .bak 自动备份自愈
     let db_path = app_dir.join("kuyin.db");
     let _ = BackupManager::verify_and_auto_heal(&db_path);
-    let db = Arc::new(Database::init(&db_path).expect("初始化 SQLite 数据库失败"));
+    let db = Arc::new(
+        Database::init(&db_path)
+            .unwrap_or_else(|e| fatal_startup_dialog("酷音 KuYin 启动失败", &format!("初始化本地数据库失败（请确认没有其他实例占用文件）：\n{e}"))),
+    );
 
     // 3. 初始化系统原生 MediaPlayer 硬件解码引擎
-    let engine =
-        Arc::new(WindowsPlaybackEngine::new().expect("初始化原生 Windows MediaPlayer 失败"));
+    let engine = Arc::new(
+        WindowsPlaybackEngine::new()
+            .unwrap_or_else(|e| fatal_startup_dialog("酷音 KuYin 启动失败", &format!("初始化 Windows 原生媒体引擎失败：\n{e}"))),
+    );
 
     // 4. 初始化酷狗概念版直连引擎并恢复设备指纹与登录凭证
     let guid = db.get_setting("guid").unwrap_or_else(|| {
@@ -1052,6 +1156,7 @@ fn main() {
         db: Arc::clone(&db),
         storage_dir: app_dir.clone(),
         pending_nav_tab: std::sync::Mutex::new(None),
+        pending_migration_dir: std::sync::Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -1063,6 +1168,24 @@ fn main() {
         .setup(move |app| {
             let handle = app.handle().clone();
 
+            // 绑定网关登录过期与风控实时回调（同步清理 SQLite 登录项并通知前端刷新 UI）
+            let db_gw = Arc::clone(&db);
+            let handle_gw = handle.clone();
+            kugou_client.set_gateway_callback(Arc::new(move |ev| match ev {
+                GatewayEvent::AuthExpired(msg) => {
+                    let _ = db_gw.delete_setting("user_token");
+                    let _ = db_gw.delete_setting("user_id");
+                    let _ = db_gw.delete_setting("user_nickname");
+                    let _ = db_gw.delete_setting("user_pic");
+                    let _ = db_gw.delete_setting("user_t1");
+                    let _ = handle_gw.emit("auth-expired", ());
+                    let _ = handle_gw.emit("player-toast", msg);
+                }
+                GatewayEvent::RiskAlert(msg) => {
+                    let _ = handle_gw.emit("player-toast", msg);
+                }
+            }));
+
             // 系统托盘与 WM_TASKBARCREATED 守护监听
             TrayManager::setup_tray(&handle)?;
 
@@ -1070,11 +1193,11 @@ fn main() {
             let sc_cfg = ShortcutManager::load_config(&db);
             let _ = ShortcutManager::apply_shortcuts(&handle, &sc_cfg);
 
-            // 主窗口应用 Win11 Mica 云母材质（默认浅色模式，兼容跟随系统深浅色）并恢复多显示器安全坐标
+            // 主窗口应用 Win11 原生深浅色边框与圆角阴影并恢复多显示器安全坐标
             let is_dark = resolve_is_dark(&db);
             if let Some(win) = app.get_webview_window("main") {
                 WindowManager::restore_window_bounds(&win, &db);
-                WindowManager::apply_win11_mica(&win, is_dark);
+                WindowManager::apply_win11_window_style(&win, is_dark);
             }
 
             // 异步启动后台播放守护、恢复断点、刷新登录态、每日静默续期概念版 VIP 与设备 dfid
@@ -1183,8 +1306,13 @@ fn main() {
                 } else {
                     // 架构红线（四.1）：第 2 级窗口休眠——保存坐标后调用 window.destroy() 彻底销毁 WebView2 进程组，后台内存回落至 12~18MB！
                     api.prevent_close();
+                    reset_window_minimized_flag();
                     log_info("触发第 2 级托盘休眠：执行 window.destroy() 彻底销毁 WebView2 进程组");
                     let _ = window.destroy();
+                }
+            } else if let WindowEvent::Moved(_) = event {
+                if let Some(ww) = window.app_handle().get_webview_window(window.label()) {
+                    WindowManager::cache_live_window_bounds(&ww);
                 }
             } else if let WindowEvent::Resized(_) = event {
                 let is_min = window.is_minimized().unwrap_or(false);
@@ -1197,6 +1325,11 @@ fn main() {
                 } else if !is_min && prev_min {
                     if let Some(ww) = window.app_handle().get_webview_window(window.label()) {
                         WindowManager::resume_webview(&ww);
+                        WindowManager::cache_live_window_bounds(&ww);
+                    }
+                } else if !is_min {
+                    if let Some(ww) = window.app_handle().get_webview_window(window.label()) {
+                        WindowManager::cache_live_window_bounds(&ww);
                     }
                 }
             }
@@ -1276,7 +1409,12 @@ fn main() {
             clean_temp_cache,
         ])
         .build(context)
-        .expect("构建酷音 KuYin 宿主失败")
+        .unwrap_or_else(|e| {
+            fatal_startup_dialog(
+                "酷音 KuYin 启动失败",
+                &format!("初始化应用窗口宿主失败（请确认已安装 WebView2 Runtime）：\n{e:?}"),
+            )
+        })
         .run(|_app, event| {
             // 阻止关闭最后一个窗口（window.destroy()）后事件循环自动退出进程，确保托盘零 WebView2 后台常驻！
             if let RunEvent::ExitRequested { api, .. } = event {
@@ -1290,13 +1428,33 @@ fn main() {
 fn resolve_storage_dir() -> PathBuf {
     let default_dir = app_data_dir_fallback();
     let pointer_file = default_dir.join("storage_path.txt");
+    let migrate_marker = default_dir.join("storage_migrate_from.txt");
+
     if let Ok(raw) = std::fs::read_to_string(&pointer_file) {
         let custom = raw.trim();
         if !custom.is_empty() {
             let custom_path = PathBuf::from(custom);
             if std::fs::create_dir_all(&custom_path).is_ok() {
+                // 若上次更改目录后未正常退出，启动时在打开数据库前完成旧库 WAL 合并与最终数据续迁
+                if let Ok(src_raw) = std::fs::read_to_string(&migrate_marker) {
+                    let src_dir = PathBuf::from(src_raw.trim());
+                    let src_db = src_dir.join("kuyin.db");
+                    let dst_db = custom_path.join("kuyin.db");
+                    if src_db != dst_db && src_db.exists() {
+                        if let Ok(conn) = rusqlite::Connection::open(&src_db) {
+                            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                        }
+                        if copy_db_cleanly(&src_db, &dst_db).is_ok() {
+                            let _ = std::fs::remove_file(&migrate_marker);
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(&migrate_marker);
+                    }
+                }
                 return custom_path;
             }
+            // 自定义目录当前不可访问（例如外置移动硬盘已拔出）：不覆盖 pointer_file，标记提醒后临时回退默认目录
+            STORAGE_FALLBACK_WARN.store(true, Ordering::SeqCst);
         }
     }
     let _ = std::fs::create_dir_all(&default_dir);
