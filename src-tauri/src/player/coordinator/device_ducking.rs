@@ -8,7 +8,6 @@ use crate::storage::log_info;
 use super::PlaybackCoordinator;
 
 impl PlaybackCoordinator {
-    /// 根据播放意图与自动避让态同步外部音频监控的活跃状态（非活跃时彻底休眠，0% CPU）
     pub(super) fn sync_external_audio_monitor(&self) {
         let should = self.desired_playing.load(Ordering::SeqCst)
             || self.external_audio_ctrl.auto_paused.load(Ordering::SeqCst);
@@ -26,7 +25,6 @@ impl PlaybackCoordinator {
         self.sync_external_audio_monitor();
     }
 
-    /// 清除外部音频自动暂停标记；若用户是在自动暂停期间主动按播放，则本轮外部发声结束前不再抢暂停
     pub(super) fn clear_external_auto_pause(&self, suppress_if_was_auto_paused: bool) {
         let was_auto = self
             .external_audio_ctrl
@@ -46,7 +44,6 @@ impl PlaybackCoordinator {
         self.sync_external_audio_monitor();
     }
 
-    /// 切换「其他软件发声时自动暂停并延迟恢复」开关并持久化至 SQLite
     pub fn set_auto_pause_on_other_audio(&self, enabled: bool) -> Result<(), String> {
         self.db
             .set_setting("auto_pause_on_other_audio", if enabled { "1" } else { "0" })?;
@@ -72,7 +69,6 @@ impl PlaybackCoordinator {
         Ok(())
     }
 
-    /// 其他软件持续发声超过防抖阈值：平滑淡出暂停，并保留恢复标记等待对方静音后自动续播
     pub(super) async fn handle_external_audio_started(&self) {
         if !self.external_audio_ctrl.enabled.load(Ordering::SeqCst)
             || self.external_audio_ctrl.auto_paused.load(Ordering::SeqCst)
@@ -110,13 +106,11 @@ impl PlaybackCoordinator {
         }
         // 暂停后立即恢复底层 MediaPlayer 音量设定，确保后续任意恢复路径音量准确无损
         let _ = self.engine.set_volume(target_vol).await;
-        #[cfg(windows)]
         SmtcManager::update_playback_status(self.engine.raw_player(), false);
         self.persist_snapshot_now().await;
         log_info("检测到其他软件持续播放音频，已自动淡出暂停并在对方停止后恢复");
     }
 
-    /// 其他软件彻底安静达到延迟恢复门槛：若仍由自动避让暂停，则平滑淡入自动恢复播放
     pub(super) async fn handle_external_audio_stopped(&self) {
         if !self.external_audio_ctrl.enabled.load(Ordering::SeqCst) {
             self.external_audio_ctrl
@@ -133,7 +127,6 @@ impl PlaybackCoordinator {
             return;
         }
 
-        // 若用户绑定了指定输出设备且该设备当前处于离线态，则不强行恢复
         let has_watched = self.watched_device_id.lock().await.is_some();
         if has_watched && !self.watched_device_online.load(Ordering::SeqCst) {
             self.sync_external_audio_monitor();
@@ -143,9 +136,8 @@ impl PlaybackCoordinator {
         if self.has_active_source.load(Ordering::SeqCst) {
             self.set_desired_playing(true);
             let target_vol = self.engine.get_user_volume().await;
-            self.engine.ramp_raw_volume(0.0, 0.0, 10).await;
+            self.engine.mute_raw_volume();
             if self.engine.play().await.is_ok() {
-                #[cfg(windows)]
                 SmtcManager::update_playback_status(self.engine.raw_player(), true);
                 self.engine.ramp_raw_volume(0.0, target_vol, 160).await;
                 log_info("其他软件音频已停止，已自动淡入恢复播放");
@@ -159,7 +151,6 @@ impl PlaybackCoordinator {
         self.sync_external_audio_monitor();
     }
 
-    /// 更新当前绑定的指定输出设备（非空时自动开启断开暂停/重连恢复；为空即跟随系统默认时自动关闭）
     pub async fn update_watched_device(&self, device_id: Option<String>) {
         let norm = device_id
             .map(|s| s.trim().to_string())
@@ -179,7 +170,6 @@ impl PlaybackCoordinator {
     }
 
     pub(super) async fn handle_device_change(&self, events: &[DeviceWatchEvent]) {
-        // 无论是否绑定特定设备，系统默认播放设备变更或插拔均需通知外部音频监控重绑 IMMDevice
         self.external_audio_ctrl
             .device_dirty
             .store(true, Ordering::SeqCst);
@@ -213,19 +203,11 @@ impl PlaybackCoordinator {
                 "检测到指定音频输出设备已重新连接 ({target_id})，等待 200ms 后重建音频拓扑 (恢复播放: {resume_playing})"
             ));
             tokio::time::sleep(Duration::from_millis(200)).await;
-            #[cfg(windows)]
-            {
-                let _ = DeviceManager::set_audio_device(
-                    self.engine.raw_player(),
-                    Some(target_id),
-                )
-                .await;
-            }
+            let _ = DeviceManager::set_audio_device(self.engine.raw_player(), Some(target_id)).await;
             let _ = self.rebind_stream_to_current_device(resume_playing).await;
         }
     }
 
-    /// 设备断开时记录原播放状态、保存当前毫秒进度、暂停播放并标记旧 WASAPI 拓扑失效
     pub(super) async fn invalidate_device_topology_and_pause(&self) {
         let progress = self.engine.get_progress().await;
         let was_playing = progress.is_playing
@@ -244,12 +226,10 @@ impl PlaybackCoordinator {
         self.pending_resume_ms.store(pos_ms, Ordering::SeqCst);
         let _ = self.engine.pause().await;
         self.has_active_source.store(false, Ordering::SeqCst);
-        #[cfg(windows)]
         SmtcManager::update_playback_status(self.engine.raw_player(), false);
         self.persist_snapshot_now().await;
     }
 
-    /// 通过重新调用 SetSource (load_uri_and_verify) 强制 Media Foundation 在新输出设备上重建音频渲染拓扑，并恢复至原毫秒进度
     pub(super) async fn rebind_stream_to_current_device(&self, should_play: bool) -> Result<(), String> {
         let current = {
             let q = self.queue.lock().await;
@@ -305,7 +285,6 @@ impl PlaybackCoordinator {
                 self.set_desired_playing(should_play);
                 self.pending_resume_ms.store(0, Ordering::SeqCst);
                 self.last_known_pos_ms.store(resume_ms, Ordering::SeqCst);
-                #[cfg(windows)]
                 SmtcManager::update_playback_status(self.engine.raw_player(), should_play);
                 log_info(&format!(
                     "已在新音频输出设备上重建 MediaSource 拓扑并恢复至 {resume_ms}ms"
@@ -319,7 +298,6 @@ impl PlaybackCoordinator {
             .await
     }
 
-    /// 用户在设置页手动切换输出设备后，若当前已有打开的音频源，立即在新设备上重建拓扑以实时切换声音输出
     pub async fn rebind_stream_after_device_switch(&self) {
         if self.has_active_source.load(Ordering::SeqCst) {
             let is_playing =

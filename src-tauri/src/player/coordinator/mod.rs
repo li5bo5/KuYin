@@ -6,7 +6,7 @@ mod queue_ops;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter};
@@ -73,10 +73,10 @@ pub struct PlaybackCoordinator {
     kugou: Arc<KugouClient>,
     db: Arc<Database>,
     queue: Arc<Mutex<PlaybackQueue>>,
-    runtime: Arc<Mutex<ActiveTrackRuntime>>,
-    fm: Arc<Mutex<FmSessionState>>,
-    switch_cancel: Arc<Mutex<Option<CancellationToken>>>,
-    app_handle: Arc<Mutex<Option<AppHandle>>>,
+    runtime: Mutex<ActiveTrackRuntime>,
+    fm: Mutex<FmSessionState>,
+    switch_cancel: Mutex<Option<CancellationToken>>,
+    app_handle: OnceLock<AppHandle>,
     consecutive_failures: AtomicU32,
     has_active_source: AtomicBool,
     desired_playing: AtomicBool,
@@ -85,8 +85,8 @@ pub struct PlaybackCoordinator {
     was_playing_before_disconnect: AtomicBool,
     pending_resume_ms: AtomicU64,
     last_known_pos_ms: AtomicU64,
-    current_quality: Arc<Mutex<String>>,
-    watched_device_id: Arc<Mutex<Option<String>>>,
+    current_quality: Mutex<String>,
+    watched_device_id: Mutex<Option<String>>,
     watched_device_online: AtomicBool,
     tray_cover_bgra: Arc<Mutex<TrayCoverCache>>,
     external_audio_ctrl: Arc<ExternalAudioMonitorControl>,
@@ -136,13 +136,13 @@ impl PlaybackCoordinator {
             kugou,
             db,
             queue: Arc::new(Mutex::new(PlaybackQueue::new())),
-            runtime: Arc::new(Mutex::new(ActiveTrackRuntime {
+            runtime: Mutex::new(ActiveTrackRuntime {
                 track: None,
                 active_url: None,
                 backup_urls: VecDeque::new(),
                 reauth_attempted: false,
-            })),
-            fm: Arc::new(Mutex::new(FmSessionState {
+            }),
+            fm: Mutex::new(FmSessionState {
                 active: false,
                 style_id: selected_style.id,
                 style_name: selected_style.name,
@@ -151,9 +151,9 @@ impl PlaybackCoordinator {
                 fm_offset: -1,
                 fetching: false,
                 preview_track: None,
-            })),
-            switch_cancel: Arc::new(Mutex::new(None)),
-            app_handle: Arc::new(Mutex::new(None)),
+            }),
+            switch_cancel: Mutex::new(None),
+            app_handle: OnceLock::new(),
             consecutive_failures: AtomicU32::new(0),
             has_active_source: AtomicBool::new(false),
             desired_playing: AtomicBool::new(false),
@@ -162,8 +162,8 @@ impl PlaybackCoordinator {
             was_playing_before_disconnect: AtomicBool::new(false),
             pending_resume_ms: AtomicU64::new(0),
             last_known_pos_ms: AtomicU64::new(0),
-            current_quality: Arc::new(Mutex::new(quality)),
-            watched_device_id: Arc::new(Mutex::new(initial_dev.clone())),
+            current_quality: Mutex::new(quality),
+            watched_device_id: Mutex::new(initial_dev.clone()),
             watched_device_online: AtomicBool::new(true),
             tray_cover_bgra: Arc::new(Mutex::new(None)),
             external_audio_ctrl: Arc::new(ExternalAudioMonitorControl::new(
@@ -177,13 +177,11 @@ impl PlaybackCoordinator {
         &self.engine
     }
 
-    /// 从 SQLite 恢复上次退出时的播放队列、曲目、进度、音量与模式（按需延迟换链，启动零流量浪费）
     pub async fn restore_from_db(&self) {
         let Some(saved) = self.db.load_playback_snapshot() else {
             return;
         };
 
-        // 若上次退出时音量为 0，冷启动恢复为安全默认音量 0.2（保持暂停态），防止点击播放无声
         let safe_volume = if saved.volume <= 0.0001 {
             0.2
         } else {
@@ -204,15 +202,12 @@ impl PlaybackCoordinator {
             q.set_mode(mode);
             q.set_queue(tracks, start_idx);
             if let Some(curr) = q.get_current_track() {
-                #[cfg(windows)]
-                {
-                    let _ = SmtcManager::update_metadata(
-                        self.engine.raw_player(),
-                        &curr.name,
-                        &curr.singer,
-                        curr.cover_url.as_deref(),
-                    );
-                }
+                let _ = SmtcManager::update_metadata(
+                    self.engine.raw_player(),
+                    &curr.name,
+                    &curr.singer,
+                    curr.cover_url.as_deref(),
+                );
             }
         } else {
             let mut q = self.queue.lock().await;
@@ -231,19 +226,13 @@ impl PlaybackCoordinator {
         ));
     }
 
-    /// 启动独立于 WebView2 的后台事件守护协程与低频（6秒）落盘节流器
     pub async fn attach_background_services(self: &Arc<Self>, app: AppHandle) {
-        {
-            let mut guard = self.app_handle.lock().await;
-            *guard = Some(app);
-        }
+        let _ = self.app_handle.set(app);
 
-        // 启动时若用户已配置指定音频设备，尝试绑定并同步在线状态
         let init_dev = self.watched_device_id.lock().await.clone();
         if let Some(ref dev_id) = init_dev {
             let online = DeviceManager::is_device_online(dev_id).await;
             self.watched_device_online.store(online, Ordering::SeqCst);
-            #[cfg(windows)]
             if online {
                 let _ = DeviceManager::set_audio_device(
                     self.engine.raw_player(),
@@ -257,14 +246,7 @@ impl PlaybackCoordinator {
         let _ = self.engine.bind_events(engine_tx);
 
         let (smtc_tx, mut smtc_rx) = mpsc::unbounded_channel::<SmtcAction>();
-        #[cfg(windows)]
-        {
-            let _ = SmtcManager::setup_smtc(self.engine.raw_player(), smtc_tx);
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = smtc_tx;
-        }
+        let _ = SmtcManager::setup_smtc(self.engine.raw_player(), smtc_tx);
 
         let (dev_tx, mut dev_rx) = mpsc::unbounded_channel::<DeviceWatchEvent>();
         DeviceManager::start_device_watcher(dev_tx);
@@ -272,8 +254,6 @@ impl PlaybackCoordinator {
         let (ext_audio_tx, mut ext_audio_rx) = mpsc::unbounded_channel::<ExternalAudioEvent>();
         spawn_external_audio_monitor(Arc::clone(&self.external_audio_ctrl), ext_audio_tx);
 
-        // 守护协程 1：监听内核 MediaEnded / MediaFailed、硬件 SMTC 按键、指定音频设备断开/重连及外部软件音频会话
-        // 耗时换链与容灾任务通过 tokio::spawn 异步派发，确保 SMTC 媒体键与设备事件永不阻塞
         let coord_events = Arc::clone(self);
         tokio::spawn(async move {
             loop {
@@ -331,12 +311,14 @@ impl PlaybackCoordinator {
             }
         });
 
-        // 守护协程 2：低频节流持久化（每 6 秒仅在播放中同步一次进度到 SQLite，严格遵守 ≥ 5s 红线）
         let coord_persist = Arc::clone(self);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(6));
             loop {
                 ticker.tick().await;
+                if !coord_persist.has_active_source.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let progress = coord_persist.engine.get_progress().await;
                 if progress.is_playing {
                     coord_persist
@@ -348,11 +330,16 @@ impl PlaybackCoordinator {
         });
     }
 
-
-    pub(super) async fn emit_toast(&self, message: &str) {
-        let guard = self.app_handle.lock().await;
-        if let Some(ref app) = *guard {
+    pub(super) fn emit_toast(&self, message: &str) {
+        if let Some(app) = self.app_handle.get() {
             let _ = app.emit("player-toast", message.to_string());
+        }
+    }
+
+    pub(super) async fn cancel_pending_switch(&self) {
+        let mut guard = self.switch_cancel.lock().await;
+        if let Some(prev) = guard.take() {
+            prev.cancel();
         }
     }
 
@@ -366,7 +353,33 @@ impl PlaybackCoordinator {
         token
     }
 
-    /// 持久化当前快照至 SQLite（放入阻塞线程池避免阻塞 Tokio 调度；队列未变更时仅增量更新进度与音量）
+    pub(super) async fn stop_and_reset_playback(&self) {
+        self.cancel_pending_switch().await;
+        {
+            let mut fm = self.fm.lock().await;
+            fm.active = false;
+        }
+        self.paused_by_zero_volume.store(false, Ordering::SeqCst);
+        self.clear_external_auto_pause(false);
+        self.set_desired_playing(false);
+        self.has_active_source.store(false, Ordering::SeqCst);
+        self.pending_resume_ms.store(0, Ordering::SeqCst);
+        self.last_known_pos_ms.store(0, Ordering::SeqCst);
+        self.engine.unload();
+        {
+            let mut rt = self.runtime.lock().await;
+            rt.track = None;
+            rt.active_url = None;
+            rt.backup_urls.clear();
+            rt.reauth_attempted = false;
+        }
+        {
+            let mut cg = self.tray_cover_bgra.lock().await;
+            *cg = None;
+        }
+        SmtcManager::set_stopped(self.engine.raw_player());
+    }
+
     pub async fn persist_snapshot_now(&self) {
         let progress = self.engine.get_progress().await;
         let pos_ms = if self.has_active_source.load(Ordering::SeqCst) {
@@ -424,7 +437,6 @@ impl PlaybackCoordinator {
     }
 
 
-    /// 非阻塞读取当前曲目的 40x40 托盘封面 BGRA 缓存（缓存未命中时立即返回 None 保障菜单 0ms 弹出，并在后台异步预热供下次展示）
     pub async fn peek_tray_cover_bgra(&self) -> Option<Vec<u8>> {
         let current = {
             let q = self.queue.lock().await;
@@ -454,7 +466,6 @@ impl PlaybackCoordinator {
         None
     }
 
-    /// 生成同步给无状态前端视图的完整状态快照
     pub async fn get_snapshot(&self) -> PlayerSnapshot {
         let progress = self.engine.get_progress().await;
         if progress.is_playing {

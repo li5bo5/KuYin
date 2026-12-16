@@ -45,7 +45,6 @@
       <p>暂无播放历史，去「发现」或「榜单」听听好歌吧</p>
     </div>
 
-    <!-- 超过 20 首由 VirtualSongList 自动启用每页 20 首翻页 -->
     <div v-else class="list-wrapper">
       <VirtualSongList :songs="historySongs" />
     </div>
@@ -53,15 +52,12 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, onMounted, onUnmounted } from 'vue';
+import { ref, onMounted, onUnmounted } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import VirtualSongList from '../components/VirtualSongList.vue';
 import SvgIcon from '../components/SvgIcon.vue';
-import { useAppStore } from '../stores/app';
 import { usePlayerStore, type Track } from '../stores/player';
-import { formatSafeCover } from '../utils/trackMapper';
 
-const appStore = useAppStore();
 const playerStore = usePlayerStore();
 const historySongs = ref<Track[]>([]);
 const loading = ref(true);
@@ -79,16 +75,7 @@ function resetClearConfirm() {
 async function loadHistory() {
   loading.value = true;
   try {
-    const list = await invoke<any[]>('get_history', { limit: 200 });
-    historySongs.value = list.map((item: any) => ({
-      hash: item.hash,
-      name: item.name,
-      singer: item.singer,
-      album_id: item.album_id ?? undefined,
-      album_audio_id: item.album_audio_id ?? undefined,
-      duration: item.duration || 180,
-      cover_url: item.cover_url ? formatSafeCover(item.cover_url, 100) : undefined,
-    }));
+    historySongs.value = await invoke<Track[]>('get_history', { limit: 200 });
   } catch (err) {
     console.warn('获取播放历史失败:', err);
   } finally {
@@ -126,15 +113,6 @@ function appendAllHistory() {
     playerStore.appendQueue(historySongs.value);
   }
 }
-
-watch(
-  () => appStore.currentTab,
-  (tab) => {
-    if (tab === 'history') {
-      loadHistory();
-    }
-  }
-);
 
 onMounted(() => {
   loadHistory();

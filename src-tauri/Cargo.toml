@@ -1,6 +1,6 @@
 [package]
 name = "kuyin"
-version = "1.2.0"
+version = "1.3.0"
 description = "KuYin - Windows 11 Ultra Low Memory Music Player"
 authors = ["KuYin Authors"]
 edition = "2021"
@@ -19,22 +19,19 @@ tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs"] }
-tokio-util = { version = "0.7", features = ["rt"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls", "gzip"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio-util = { version = "0.7", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 md-5 = "0.10"
 sha1 = "0.10"
 aes = "0.8"
 cbc = "0.1"
-rsa = { version = "0.9", features = ["sha2"] }
 base64 = "0.22"
 flate2 = "1.0"
 num-bigint = "0.4"
 lru = "0.12"
 uuid = { version = "1", features = ["v4"] }
-
-[target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Foundation",
     "Foundation_Collections",

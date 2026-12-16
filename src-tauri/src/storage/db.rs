@@ -2,6 +2,8 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::sync::Mutex;
 
+use crate::player::model::Track;
+
 use super::logger::log_info;
 
 #[derive(Clone, Debug)]
@@ -27,7 +29,6 @@ impl Database {
         let conn = Connection::open(&path_buf)
             .map_err(|e| format!("打开 SQLite 数据库失败: {e:?}"))?;
 
-        // 架构红线（六.4）：开启 WAL 模式与 NORMAL 同步，兼顾低 IO 与防坏库
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -36,16 +37,13 @@ impl Database {
         )
         .map_err(|e| format!("配置 SQLite PRAGMA 失败: {e:?}"))?;
 
-        // 创建核心表与 200 条历史硬上限 Trigger
         conn.execute_batch(
-            "-- 基础键值配置表 (设置项、登录态、窗口坐标、设备指纹等)
-            CREATE TABLE IF NOT EXISTS kv_settings (
+            "CREATE TABLE IF NOT EXISTS kv_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             );
 
-            -- 播放状态与队列快照表 (低频落盘与断点恢复)
             CREATE TABLE IF NOT EXISTS playback_snapshot (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 current_track_hash TEXT,
@@ -56,7 +54,6 @@ impl Database {
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             );
 
-            -- 播放历史表 (硬性上限 200 条)
             CREATE TABLE IF NOT EXISTS playback_history (
                 hash TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -68,7 +65,6 @@ impl Database {
                 played_at DATETIME DEFAULT CURRENT_TIMESTAMP
             );
 
-            -- 架构红线（六.4）：Trigger 自动淘汰最旧记录，确保历史表永不超过 200 条
             CREATE TRIGGER IF NOT EXISTS limit_playback_history_200
             AFTER INSERT ON playback_history
             BEGIN
@@ -125,14 +121,13 @@ impl Database {
         Ok(())
     }
 
-    pub fn delete_setting(&self, key: &str) -> Result<(), String> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| "数据库锁获取失败".to_string())?;
-        conn.execute("DELETE FROM kv_settings WHERE key = ?1", params![key])
-            .map_err(|e| format!("删除配置失败: {e:?}"))?;
-        Ok(())
+    pub fn clear_auth_settings(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "DELETE FROM kv_settings WHERE key IN ('user_token', 'user_id', 'user_nickname', 'user_pic', 'user_t1')",
+                [],
+            );
+        }
     }
 
     pub fn save_playback_snapshot(
@@ -163,7 +158,6 @@ impl Database {
         Ok(())
     }
 
-    /// 仅增量更新播放进度、音量与模式（当播放队列未变更时跳过整表 JSON 序列化与大字段覆盖）
     pub fn update_playback_progress_only(
         &self,
         track_hash: Option<&str>,
@@ -216,17 +210,7 @@ impl Database {
         .ok()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_history(
-        &self,
-        hash: &str,
-        name: &str,
-        singer: &str,
-        album_id: Option<&str>,
-        album_audio_id: Option<i64>,
-        duration: u32,
-        cover_url: Option<&str>,
-    ) -> Result<(), String> {
+    pub fn record_history(&self, track: &Track, cover_url: Option<&str>) -> Result<(), String> {
         let conn = self
             .conn
             .lock()
@@ -242,20 +226,28 @@ impl Database {
                 duration = ?6,
                 cover_url = ?7,
                 played_at = CURRENT_TIMESTAMP",
-            params![hash, name, singer, album_id, album_audio_id, duration, cover_url],
+            params![
+                &track.hash,
+                &track.name,
+                &track.singer,
+                track.album_id.as_deref(),
+                track.album_audio_id,
+                track.duration,
+                cover_url
+            ],
         )
         .map_err(|e| format!("记录播放历史失败: {e:?}"))?;
         Ok(())
     }
 
-    pub fn get_history(&self, limit: u32) -> Result<Vec<serde_json::Value>, String> {
+    pub fn get_history(&self, limit: u32) -> Result<Vec<Track>, String> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| "数据库锁获取失败".to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT hash, name, singer, album_id, album_audio_id, duration, cover_url, played_at
+                "SELECT hash, name, singer, album_id, album_audio_id, duration, cover_url
                  FROM playback_history
                  ORDER BY played_at DESC
                  LIMIT ?1",
@@ -271,18 +263,19 @@ impl Database {
                 let album_audio_id: Option<i64> = row.get(4)?;
                 let duration: u32 = row.get(5)?;
                 let cover_url: Option<String> = row.get(6)?;
-                let played_at: String = row.get(7)?;
 
-                Ok(serde_json::json!({
-                    "hash": hash,
-                    "name": name,
-                    "singer": singer,
-                    "album_id": album_id,
-                    "album_audio_id": album_audio_id,
-                    "duration": duration,
-                    "cover_url": cover_url,
-                    "played_at": played_at,
-                }))
+                Ok(Track {
+                    hash,
+                    name,
+                    singer,
+                    album_id,
+                    album_audio_id,
+                    duration: if duration == 0 { 180 } else { duration },
+                    cover_url: cover_url
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.replace("{size}", "100").replace("http://", "https://")),
+                    fileid: None,
+                })
             })
             .map_err(|e| format!("查询历史执行失败: {e:?}"))?;
 
@@ -303,7 +296,6 @@ impl Database {
         Ok(())
     }
 
-    /// 截断回收 SQLite WAL 预写日志临时文件体积
     pub fn checkpoint_wal(&self) {
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");

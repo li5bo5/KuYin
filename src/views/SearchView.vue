@@ -44,7 +44,6 @@
       <p>正在检索酷狗概念版全网曲库...</p>
     </div>
 
-    <!-- 单曲结果（内置每页 20 首翻页） -->
     <template v-else-if="searchType === 'song'">
       <div v-if="songs.length === 0" class="empty-state">暂无相关单曲结果</div>
       <div v-else class="list-wrapper">
@@ -58,7 +57,6 @@
       </div>
     </template>
 
-    <!-- 歌手 / 专辑 / 歌单 卡片网格结果（每页 20 个，超过 20 个启用翻页） -->
     <template v-else>
       <div v-if="entities.length === 0" class="empty-state">暂无相关搜索结果</div>
       <template v-else>

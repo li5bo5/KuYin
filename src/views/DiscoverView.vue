@@ -1,6 +1,5 @@
 <template>
   <div class="view-container">
-    <!-- 栏目 1：私人 FM（标题格式统一为 22px 粗体 + 12px 副标题） -->
     <section class="discover-section">
       <div class="section-header fm-section-header">
         <div>
@@ -10,7 +9,6 @@
           </p>
         </div>
 
-        <!-- 风格栏：固定 [红心Radio] [小众Radio] [热门] + 动态第 4 槽（首次默认专注，记住更多里最新选中的风格） + [更多 ▾] -->
         <div class="fm-style-bar" ref="moreMenuRef">
           <button
             v-for="item in quickStyleSlots"
@@ -56,7 +54,6 @@
         </div>
       </div>
 
-      <!-- 私人 FM 播放横幅卡片 -->
       <div class="fm-banner">
         <div class="fm-cover-wrap">
           <img
@@ -123,7 +120,6 @@
       </div>
     </section>
 
-    <!-- 栏目 2：为你推荐（8 大概念版专属推荐卡片矩阵，支持一键直播或进详情浏览） -->
     <section class="discover-section">
       <div class="section-header">
         <div>
@@ -162,7 +158,6 @@
       </div>
     </section>
 
-    <!-- 栏目 3：歌单发现 -->
     <section class="discover-section plaza-section">
       <div class="section-header">
         <div>
@@ -211,7 +206,6 @@
         </div>
       </div>
 
-      <!-- 严格每页 3 行换页，显示总页数 -->
       <div v-if="showPager" class="fluent-pagination discover-pager">
         <button
           class="fluent-btn pager-btn"
@@ -358,7 +352,6 @@ const loading = ref(true);
 const brokenCardCovers = reactive<Record<string, boolean>>({});
 const quickPlayingKey = ref('');
 
-// 私人 FM 无状态视图数据（100% 播放与续播状态在 Rust 后端托管）
 const fmConfig = ref<FmConfigPayload>({
   fixed_styles: [
     { id: 'normal', name: '红心Radio', category: '私人FM' },
@@ -437,7 +430,6 @@ watch(displayFmCover, () => {
   fmCoverErr.value = false;
 });
 
-// 修复 ResizeObserver 绑定：监听 gridRef 挂载变化（不再因首屏 loading=true 错过绑定）
 watch(gridRef, (el) => {
   if (resizeObserver) {
     resizeObserver.disconnect();
@@ -454,7 +446,8 @@ watch(gridRef, (el) => {
 });
 
 function updateGridCols() {
-  const width = gridRef.value?.clientWidth || 700;
+  const width = gridRef.value?.clientWidth ?? 0;
+  if (width <= 0) return;
   const calculatedCols = Math.max(3, Math.floor((width + 14) / (140 + 14)));
   if (calculatedCols !== cols.value) {
     cols.value = calculatedCols;
@@ -729,7 +722,6 @@ onUnmounted(() => {
   margin-top: 2px;
 }
 
-/* 私人 FM 风格选择胶囊栏 */
 .fm-style-bar {
   display: flex;
   align-items: center;
@@ -903,7 +895,6 @@ onUnmounted(() => {
   padding: 0;
 }
 
-/* 为你推荐 2 行 × 4 列卡片矩阵 */
 .rec-card-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

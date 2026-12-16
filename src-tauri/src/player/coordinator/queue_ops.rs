@@ -1,7 +1,5 @@
 use std::sync::atomic::Ordering;
 
-use crate::platform::smtc::SmtcManager;
-
 use super::super::model::{PlaybackMode, Track};
 use super::PlaybackCoordinator;
 
@@ -30,12 +28,11 @@ impl PlaybackCoordinator {
         };
         self.queue_dirty.store(true, Ordering::SeqCst);
 
-        self.consecutive_failures.store(0, Ordering::SeqCst);
         if let Some(track) = first_to_play {
-            self.paused_by_zero_volume.store(false, Ordering::SeqCst);
-            self.clear_external_auto_pause(true);
-            self.set_desired_playing(true);
+            self.prepare_fresh_playback();
             self.load_and_play_internal(track, 0, true).await?;
+        } else {
+            self.consecutive_failures.store(0, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -88,30 +85,7 @@ impl PlaybackCoordinator {
                 let _ = self.load_and_play_internal(track, 0, keep_playing).await;
                 return;
             } else {
-                {
-                    let mut fm = self.fm.lock().await;
-                    fm.active = false;
-                }
-                self.paused_by_zero_volume.store(false, Ordering::SeqCst);
-                self.clear_external_auto_pause(false);
-                self.set_desired_playing(false);
-                let _ = self.engine.pause().await;
-                self.has_active_source.store(false, Ordering::SeqCst);
-                self.pending_resume_ms.store(0, Ordering::SeqCst);
-                self.last_known_pos_ms.store(0, Ordering::SeqCst);
-                {
-                    let mut rt = self.runtime.lock().await;
-                    rt.track = None;
-                    rt.active_url = None;
-                    rt.backup_urls.clear();
-                    rt.reauth_attempted = false;
-                }
-                {
-                    let mut cg = self.tray_cover_bgra.lock().await;
-                    *cg = None;
-                }
-                #[cfg(windows)]
-                SmtcManager::update_playback_status(self.engine.raw_player(), false);
+                self.stop_and_reset_playback().await;
             }
         }
         self.persist_snapshot_now().await;
@@ -128,34 +102,11 @@ impl PlaybackCoordinator {
 
     pub async fn clear_queue(&self) -> Result<(), String> {
         {
-            let mut fm = self.fm.lock().await;
-            fm.active = false;
-        }
-        {
             let mut q = self.queue.lock().await;
             q.clear();
         }
         self.queue_dirty.store(true, Ordering::SeqCst);
-        self.paused_by_zero_volume.store(false, Ordering::SeqCst);
-        self.clear_external_auto_pause(false);
-        self.set_desired_playing(false);
-        let _ = self.engine.pause().await;
-        self.has_active_source.store(false, Ordering::SeqCst);
-        self.pending_resume_ms.store(0, Ordering::SeqCst);
-        self.last_known_pos_ms.store(0, Ordering::SeqCst);
-        {
-            let mut rt = self.runtime.lock().await;
-            rt.track = None;
-            rt.active_url = None;
-            rt.backup_urls.clear();
-            rt.reauth_attempted = false;
-        }
-        {
-            let mut cg = self.tray_cover_bgra.lock().await;
-            *cg = None;
-        }
-        #[cfg(windows)]
-        SmtcManager::update_playback_status(self.engine.raw_player(), false);
+        self.stop_and_reset_playback().await;
         self.persist_snapshot_now().await;
         Ok(())
     }

@@ -1,20 +1,14 @@
-/* Windows 11 Fluent Design 极简原生样式规范 (零第三方UI依赖) */
-
 :root {
   --font-family: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "Microsoft YaHei", sans-serif;
   
-  /* 基础光感与圆角 */
   --radius-sm: 4px;
   --radius-md: 8px;
   --radius-lg: 12px;
   --radius-full: 9999px;
   
-  /* 动画缓动 */
   --ease-fluent: cubic-bezier(0.1, 0.9, 0.2, 1);
   --duration-fast: 150ms;
-  --duration-normal: 250ms;
 
-  /* 默认浅色主题 (Windows 11 清爽 Fluent 实色体系，杜绝失焦或浮层透底) */
   --bg-app: #f4f6f9;
   --bg-card: #ffffff;
   --bg-card-hover: #edf1f7;
@@ -29,7 +23,6 @@
   --text-primary: #1a1d24;
   --text-secondary: rgba(18, 22, 30, 0.7);
   --text-tertiary: rgba(18, 22, 30, 0.46);
-  --text-disabled: rgba(18, 22, 30, 0.26);
   
   --accent-color: #0067c0;
   --accent-hover: #005ba9;
@@ -45,7 +38,6 @@
   --song-item-height: 56px;
 }
 
-/* 深色主题 (Windows 11 经典深色 Fluent 实色体系，杜绝失焦或浮层透底) */
 [data-theme="dark"] {
   --bg-app: #1e2024;
   --bg-card: #282b31;
@@ -61,7 +53,6 @@
   --text-primary: #ffffff;
   --text-secondary: rgba(255, 255, 255, 0.72);
   --text-tertiary: rgba(255, 255, 255, 0.45);
-  --text-disabled: rgba(255, 255, 255, 0.25);
   
   --accent-color: #60cdff;
   --accent-hover: #78d5ff;
@@ -97,7 +88,6 @@ html, body, #app {
   font-size: 14px;
 }
 
-/* 自定义滚动条 */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -116,7 +106,6 @@ html, body, #app {
   background: var(--scroll-thumb-hover);
 }
 
-/* 常用 Fluent 按钮与交互类 */
 button {
   font-family: inherit;
   border: none;
@@ -201,7 +190,6 @@ button {
   color: var(--text-tertiary);
 }
 
-/* 全局翻页条公共样式 */
 .fluent-pagination {
   display: flex;
   align-items: center;

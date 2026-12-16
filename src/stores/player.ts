@@ -49,6 +49,7 @@ export interface PlayerSnapshot {
 let visibilityHandler: (() => void) | null = null;
 let toastUnlisten: UnlistenFn | null = null;
 let toastClearTimer: number | null = null;
+let fetchingSnapshot = false;
 
 export const usePlayerStore = defineStore('player', {
   state: () => ({
@@ -92,7 +93,6 @@ export const usePlayerStore = defineStore('player', {
     fmActive: (state) => state.snapshot.fm_active,
     fmStyleId: (state) => state.snapshot.fm_style_id || 'normal',
     fmStyleName: (state) => state.snapshot.fm_style_name || '红心Radio',
-    // 强制缩略图保护：将酷狗 {size} 替换为 100
     safeCoverUrl: (state) => {
       return formatSafeCover(state.snapshot.current_track?.cover_url, 100);
     },
@@ -130,6 +130,9 @@ export const usePlayerStore = defineStore('player', {
         return;
       }
       const normHash = track.hash.toLowerCase();
+      if (this.lyricLoading && this.loadedLyricHash === normHash) {
+        return;
+      }
       if (!force && this.loadedLyricHash === normHash) {
         return;
       }
@@ -160,25 +163,52 @@ export const usePlayerStore = defineStore('player', {
       }
     },
 
-    // 架构红线（一.2）：前端仅拉取 Rust 状态快照，绝不维护本地计时器或播放引擎
     async fetchSnapshot() {
-      if (typeof document !== 'undefined' && document.hidden) {
+      if (fetchingSnapshot || (typeof document !== 'undefined' && document.hidden)) {
         return;
       }
+      fetchingSnapshot = true;
       try {
         const snap = await invoke<PlayerSnapshot>('get_snapshot');
-        const prevHash = this.snapshot.current_track?.hash || '';
+        const prevSnap = this.snapshot;
+        const prevTrack = prevSnap.current_track;
+        const nextTrack = snap.current_track;
+        const prevHash = prevTrack?.hash || '';
+        const nextHash = nextTrack?.hash || '';
+
+        if (
+          prevTrack &&
+          nextTrack &&
+          prevTrack.hash === nextTrack.hash &&
+          prevTrack.name === nextTrack.name &&
+          prevTrack.singer === nextTrack.singer &&
+          prevTrack.cover_url === nextTrack.cover_url
+        ) {
+          snap.current_track = prevTrack;
+        }
+
+        const timelineChanged =
+          prevHash !== nextHash ||
+          prevSnap.position_ms !== snap.position_ms ||
+          prevSnap.duration_ms !== snap.duration_ms ||
+          prevSnap.is_playing !== snap.is_playing ||
+          prevSnap.is_buffering !== snap.is_buffering;
+
         this.snapshot = snap;
-        this.snapshotUpdatedAt = performance.now();
-        const nextHash = snap.current_track?.hash || '';
+        if (timelineChanged) {
+          this.snapshotUpdatedAt = performance.now();
+        }
+
         if (nextHash && nextHash !== prevHash) {
           this.loadLyricForTrack(snap.current_track);
-        } else if (!nextHash) {
+        } else if (!nextHash && (this.loadedLyricHash || this.lyricLines.length > 0)) {
           this.lyricLines = [];
           this.loadedLyricHash = '';
         }
       } catch (err) {
         console.warn('同步播放器快照失败:', err);
+      } finally {
+        fetchingSnapshot = false;
       }
     },
 
@@ -193,15 +223,11 @@ export const usePlayerStore = defineStore('player', {
     async startPolling() {
       if (this.pollTimer) return;
       await this.fetchSnapshot();
-      if (this.snapshot.current_track) {
-        this.loadLyricForTrack(this.snapshot.current_track);
-      }
 
       this.pollTimer = window.setInterval(() => {
         this.fetchSnapshot();
       }, 500);
 
-      // 第 1 级窗口休眠配合：最小化到任务栏 (document.hidden) 时零轮询挂起，唤醒时 0ms 即时同步
       if (!visibilityHandler && typeof document !== 'undefined') {
         visibilityHandler = () => {
           if (!document.hidden) {

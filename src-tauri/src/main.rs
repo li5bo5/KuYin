@@ -8,7 +8,7 @@ mod player;
 mod storage;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
@@ -19,20 +19,45 @@ use audio::{AudioDeviceInfo, DeviceManager, WindowsPlaybackEngine};
 use kugou::{GatewayEvent, KugouClient};
 use platform::{ShortcutConfig, ShortcutManager, TrayManager, WindowManager};
 use player::{FmConfigPayload, PlaybackCoordinator, PlaybackMode, PlayerSnapshot, Track};
-use storage::{get_log_dir, init_logger, log_error, log_info, log_warn, BackupManager, Database};
+use storage::{
+    current_cn_date_string, get_log_dir, init_logger, log_error, log_info, log_warn, BackupManager,
+    Database,
+};
 
-/// 控制进程是否允许真正退出的全局原子门禁（防止关闭窗口销毁 WebView2 时误退出后台宿主）
 pub static ALLOW_APP_EXIT: AtomicBool = AtomicBool::new(false);
 static WINDOW_MINIMIZED_FLAG: AtomicBool = AtomicBool::new(false);
 static STORAGE_FALLBACK_WARN: AtomicBool = AtomicBool::new(false);
+static WINDOW_REVEAL_SEQ: AtomicU64 = AtomicU64::new(0);
+static WINDOW_REVEALED: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_window_revealed() {
+    WINDOW_REVEALED.store(true, Ordering::SeqCst);
+}
+
+pub fn schedule_window_reveal_fallback(app: &AppHandle) {
+    let seq = WINDOW_REVEAL_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    WINDOW_REVEALED.store(false, Ordering::SeqCst);
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        if WINDOW_REVEAL_SEQ.load(Ordering::SeqCst) == seq
+            && !WINDOW_REVEALED.swap(true, Ordering::SeqCst)
+        {
+            if let Some(win) = handle.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }
+    });
+}
 
 pub fn reset_window_minimized_flag() {
+    mark_window_revealed();
     WINDOW_MINIMIZED_FLAG.store(false, Ordering::SeqCst);
 }
 
 fn fatal_startup_dialog(title: &str, detail: &str) -> ! {
     log_error(&format!("{title}: {detail}"));
-    #[cfg(windows)]
     unsafe {
         use windows::core::{HSTRING, PCWSTR};
         use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
@@ -67,7 +92,6 @@ fn effective_storage_dir(state: &AppState) -> PathBuf {
         .unwrap_or_else(|| state.storage_dir.clone())
 }
 
-/// 解析当前应应用的深浅色状态（支持跟随 Windows 系统主题同步至托盘菜单与 Fluent 边框）
 pub fn resolve_is_dark(db: &Database) -> bool {
     match db.get_setting("theme").as_deref() {
         Some("dark") => true,
@@ -77,7 +101,6 @@ pub fn resolve_is_dark(db: &Database) -> bool {
     }
 }
 
-/// 统一应用退出清理流程：保存窗口坐标、落盘快照、回收 WAL 日志、同步待迁移目录并清理过期临时缓存
 pub async fn graceful_exit_app(app: AppHandle) {
     let state = app.state::<AppState>();
     if let Some(win) = app.get_webview_window("main") {
@@ -86,7 +109,6 @@ pub async fn graceful_exit_app(app: AppHandle) {
     state.coordinator.persist_snapshot_now().await;
     state.db.checkpoint_wal();
 
-    // 若本会话内曾更改存储目录，在最终 checkpoint 后将最新数据库完整同步至目标目录，杜绝退出前写入丢失
     let pending_target = state
         .pending_migration_dir
         .lock()
@@ -142,10 +164,15 @@ pub struct AppSettingsPayload {
     pub shortcuts: ShortcutConfig,
 }
 
-fn persist_login_from_response(db: &Database, data: &Value) -> Option<(String, String, Option<String>)> {
+async fn apply_login_response(
+    db: &Database,
+    kugou: &KugouClient,
+    data: &Value,
+    log_label: Option<&str>,
+) {
     let token = data.get("token").and_then(|v| v.as_str()).unwrap_or("").trim();
     if token.is_empty() {
-        return None;
+        return;
     }
     let userid = data
         .get("userid")
@@ -155,7 +182,7 @@ fn persist_login_from_response(db: &Database, data: &Value) -> Option<(String, S
         })
         .unwrap_or_else(|| "0".to_string());
     if userid.is_empty() || userid == "0" {
-        return None;
+        return;
     }
 
     let nickname = data
@@ -180,7 +207,10 @@ fn persist_login_from_response(db: &Database, data: &Value) -> Option<(String, S
         let _ = db.set_setting("user_t1", t1);
     }
 
-    Some((token.to_string(), userid, t1_opt))
+    kugou.update_auth(token, &userid, t1_opt.as_deref()).await;
+    if let Some(label) = log_label {
+        log_info(&format!("{label}，用户 ID: {userid}"));
+    }
 }
 
 #[tauri::command]
@@ -371,13 +401,8 @@ async fn check_wx_qr_status(uuid: String, state: State<'_, AppState>) -> Result<
             let login_res = state.kugou.login_by_wx_code(&wx_code).await?;
             if login_res.get("status").and_then(|v| v.as_i64()) == Some(1) {
                 if let Some(data) = login_res.get("data") {
-                    if let Some((token, uid, t1)) = persist_login_from_response(&state.db, data) {
-                        state
-                            .kugou
-                            .update_auth(&token, &uid, t1.as_deref())
-                            .await;
-                        log_info(&format!("微信扫码登录成功，用户 ID: {uid}"));
-                    }
+                    apply_login_response(&state.db, &state.kugou, data, Some("微信扫码登录成功"))
+                        .await;
                 }
             }
             if let Some(obj) = res.as_object_mut() {
@@ -394,13 +419,7 @@ async fn check_qr_status(qrcode: String, state: State<'_, AppState>) -> Result<V
     if let Some(data) = res.get("data") {
         let status = data.get("status").and_then(|v| v.as_i64()).unwrap_or(0);
         if status == 4 {
-            if let Some((token, uid, t1)) = persist_login_from_response(&state.db, data) {
-                state
-                    .kugou
-                    .update_auth(&token, &uid, t1.as_deref())
-                    .await;
-                log_info(&format!("扫码登录成功，用户 ID: {uid}"));
-            }
+            apply_login_response(&state.db, &state.kugou, data, Some("扫码登录成功")).await;
         }
     }
     Ok(res)
@@ -420,13 +439,7 @@ async fn login_cellphone(
     let res = state.kugou.login_by_mobile(&mobile, &code).await?;
     if res.get("status").and_then(|v| v.as_i64()) == Some(1) {
         if let Some(data) = res.get("data") {
-            if let Some((token, uid, t1)) = persist_login_from_response(&state.db, data) {
-                state
-                    .kugou
-                    .update_auth(&token, &uid, t1.as_deref())
-                    .await;
-                log_info(&format!("手机验证码登录成功，用户 ID: {uid}"));
-            }
+            apply_login_response(&state.db, &state.kugou, data, Some("手机验证码登录成功")).await;
         }
     }
     Ok(res)
@@ -441,13 +454,7 @@ async fn login_password(
     let res = state.kugou.login_by_password(&username, &password).await?;
     if res.get("status").and_then(|v| v.as_i64()) == Some(1) {
         if let Some(data) = res.get("data") {
-            if let Some((token, uid, t1)) = persist_login_from_response(&state.db, data) {
-                state
-                    .kugou
-                    .update_auth(&token, &uid, t1.as_deref())
-                    .await;
-                log_info(&format!("账号密码登录成功，用户 ID: {uid}"));
-            }
+            apply_login_response(&state.db, &state.kugou, data, Some("账号密码登录成功")).await;
         }
     }
     Ok(res)
@@ -455,11 +462,7 @@ async fn login_password(
 
 #[tauri::command]
 async fn logout(state: State<'_, AppState>) -> Result<(), String> {
-    let _ = state.db.delete_setting("user_token");
-    let _ = state.db.delete_setting("user_id");
-    let _ = state.db.delete_setting("user_nickname");
-    let _ = state.db.delete_setting("user_pic");
-    let _ = state.db.delete_setting("user_t1");
+    state.db.clear_auth_settings();
     state.kugou.update_auth("", "0", Some("")).await;
     log_info("用户已退出登录并清除本地凭证");
     Ok(())
@@ -712,7 +715,7 @@ async fn get_ranking_songs(
 }
 
 #[tauri::command]
-async fn get_history(limit: u32, state: State<'_, AppState>) -> Result<Vec<Value>, String> {
+async fn get_history(limit: u32, state: State<'_, AppState>) -> Result<Vec<Track>, String> {
     state.db.get_history(limit)
 }
 
@@ -737,24 +740,18 @@ async fn set_audio_device(
         .coordinator
         .update_watched_device(device_id.clone())
         .await;
-    #[cfg(windows)]
-    {
-        DeviceManager::set_audio_device(state.coordinator.raw_engine().raw_player(), device_id)
-            .await?;
-        state
-            .coordinator
-            .rebind_stream_after_device_switch()
-            .await;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(())
-    }
+    DeviceManager::set_audio_device(state.coordinator.raw_engine().raw_player(), device_id)
+        .await?;
+    state
+        .coordinator
+        .rebind_stream_after_device_switch()
+        .await;
+    Ok(())
 }
 
 #[tauri::command]
 async fn frontend_ready(app: AppHandle) -> Result<(), String> {
+    mark_window_revealed();
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.set_focus();
@@ -840,64 +837,53 @@ async fn set_close_behavior(
     state.db.set_setting("close_behavior", normalized)
 }
 
+fn should_exit_on_close(db: &Database) -> bool {
+    db.get_setting("close_behavior").as_deref() == Some("exit")
+}
+
 #[tauri::command]
 async fn close_main_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let close_behavior = state
-        .db
-        .get_setting("close_behavior")
-        .unwrap_or_else(|| "tray".to_string());
-
-    if close_behavior == "exit" {
+    if should_exit_on_close(&state.db) {
         graceful_exit_app(app).await;
     } else if let Some(win) = app.get_webview_window("main") {
-        WindowManager::save_window_bounds(&win, &state.db);
-        reset_window_minimized_flag();
-        log_info("触发第 2 级托盘休眠：执行 window.destroy() 彻底销毁 WebView2 进程组");
-        let _ = win.destroy();
+        WindowManager::destroy_to_tray(&win, &state.db);
     }
     Ok(())
 }
 
 #[tauri::command]
 async fn pick_storage_folder() -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(move || {
-        #[cfg(windows)]
-        unsafe {
-            use windows::Win32::System::Com::{
-                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-            };
-            use windows::Win32::UI::Shell::{
-                FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
-                SIGDN_FILESYSPATH,
-            };
+    tokio::task::spawn_blocking(move || unsafe {
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+            SIGDN_FILESYSPATH,
+        };
 
-            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let result = (|| -> Option<String> {
-                let dialog: IFileOpenDialog =
-                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-                let opts = dialog.GetOptions().ok()?;
-                dialog
-                    .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
-                    .ok()?;
-                if dialog.Show(None).is_err() {
-                    return None;
-                }
-                let item = dialog.GetResult().ok()?;
-                let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-                let path_str = pwstr.to_string().ok();
-                CoTaskMemFree(Some(pwstr.0 as _));
-                path_str
-            })();
-            if hr.is_ok() {
-                CoUninitialize();
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> Option<String> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dialog.GetOptions().ok()?;
+            dialog
+                .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+                .ok()?;
+            if dialog.Show(None).is_err() {
+                return None;
             }
-            Ok(result)
+            let item = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path_str = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as _));
+            path_str
+        })();
+        if hr.is_ok() {
+            CoUninitialize();
         }
-        #[cfg(not(windows))]
-        {
-            Ok(None)
-        }
+        Ok(result)
     })
     .await
     .map_err(|e| format!("打开文件夹选择器失败: {e}"))?
@@ -913,13 +899,11 @@ async fn set_storage_dir(new_dir: String, state: State<'_, AppState>) -> Result<
     std::fs::create_dir_all(&target_dir)
         .map_err(|e| format!("创建目标缓存目录失败: {e:?}"))?;
 
-    // 先验证目标目录可写性（避免只读/权限不足目录写入空指针）
     let probe_file = target_dir.join(".kuyin_write_probe.tmp");
     std::fs::write(&probe_file, b"ok")
         .map_err(|e| format!("目标目录不可写，已取消迁移: {e:?}"))?;
     let _ = std::fs::remove_file(&probe_file);
 
-    // 先将最新播放快照写入当前数据库并合并 WAL，随后严格校验复制到新目录的结果
     state.coordinator.persist_snapshot_now().await;
     state.db.checkpoint_wal();
 
@@ -934,7 +918,6 @@ async fn set_storage_dir(new_dir: String, state: State<'_, AppState>) -> Result<
     std::fs::create_dir_all(&bootstrap_dir)
         .map_err(|e| format!("创建引导配置目录失败: {e:?}"))?;
 
-    // 记录待续迁源目录标记（退出或下次重启自动再同步本会话新增数据，杜绝双写窗口丢数据）；若改回原目录则清理残留标记
     let migrate_marker = bootstrap_dir.join("storage_migrate_from.txt");
     if need_migrate {
         let _ = std::fs::write(&migrate_marker, state.storage_dir.display().to_string());
@@ -963,10 +946,7 @@ async fn set_storage_dir(new_dir: String, state: State<'_, AppState>) -> Result<
 async fn open_storage_folder(state: State<'_, AppState>) -> Result<String, String> {
     let dir = effective_storage_dir(&state);
     let _ = std::fs::create_dir_all(&dir);
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
-    }
+    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
     Ok(dir.display().to_string())
 }
 
@@ -997,10 +977,7 @@ async fn open_log_folder() -> Result<String, String> {
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| resolve_storage_dir().join("logs"));
     let _ = std::fs::create_dir_all(&dir);
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
-    }
+    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
     Ok(dir.display().to_string())
 }
 
@@ -1010,10 +987,7 @@ async fn open_external_url(url: String) -> Result<(), String> {
     if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
         return Err("仅支持打开 http/https 安全链接".to_string());
     }
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer").arg(trimmed).spawn();
-    }
+    let _ = std::process::Command::new("explorer").arg(trimmed).spawn();
     Ok(())
 }
 
@@ -1041,7 +1015,6 @@ async fn clean_temp_cache(state: State<'_, AppState>) -> Result<String, String> 
     Ok(msg)
 }
 
-/// 清理 WebView2 产生的 HTTP 磁盘缓存目录（`Cache`、`Code Cache`、`GPUCache`），绝不触碰 `kuyin.db`
 pub fn purge_webview_temp_cache(storage_dir: &std::path::Path, max_age_secs: u64) -> usize {
     let mut candidate_roots = vec![storage_dir.to_path_buf()];
     if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
@@ -1105,17 +1078,15 @@ fn clean_dir_files_older_than(
 }
 
 fn main() {
-    // 0. 在创建 MediaPlayer 与 Tauri 宿主前提前锁定进程 AUMID 并同步开始菜单快捷方式标识（解决便携版 Win+A 显示“未知应用”问题）
+    // 必须在创建 MediaPlayer 与窗口前锁定进程 AUMID，否则便携版 Win+A 显示“未知应用”
     platform::smtc::SmtcManager::ensure_app_identity();
 
     let context = tauri::generate_context!();
 
-    // 1. 解析应用数据/缓存目录（支持用户自定义位置）并初始化 5MB/2文件滚动日志系统
     let app_dir = resolve_storage_dir();
     let _ = init_logger(app_dir.clone());
     log_info(&format!("酷音 KuYin 启动初始化，数据目录: {}", app_dir.display()));
 
-    // 2. 数据库完整性自检与 .bak 自动备份自愈
     let db_path = app_dir.join("kuyin.db");
     let _ = BackupManager::verify_and_auto_heal(&db_path);
     let db = Arc::new(
@@ -1123,13 +1094,11 @@ fn main() {
             .unwrap_or_else(|e| fatal_startup_dialog("酷音 KuYin 启动失败", &format!("初始化本地数据库失败（请确认没有其他实例占用文件）：\n{e}"))),
     );
 
-    // 3. 初始化系统原生 MediaPlayer 硬件解码引擎
     let engine = Arc::new(
         WindowsPlaybackEngine::new()
             .unwrap_or_else(|e| fatal_startup_dialog("酷音 KuYin 启动失败", &format!("初始化 Windows 原生媒体引擎失败：\n{e}"))),
     );
 
-    // 4. 初始化酷狗概念版直连引擎并恢复设备指纹与登录凭证
     let guid = db.get_setting("guid").unwrap_or_else(|| {
         let g = kugou::config::generate_guid();
         let _ = db.set_setting("guid", &g);
@@ -1143,7 +1112,6 @@ fn main() {
     let dfid = db.get_setting("dfid").unwrap_or_default();
     let kugou_client = Arc::new(KugouClient::new(guid, mac, dfid.clone()));
 
-    // 5. 初始化独立播放状态机与协调器
     let coordinator = Arc::new(PlaybackCoordinator::new(
         Arc::clone(&engine),
         Arc::clone(&kugou_client),
@@ -1168,16 +1136,11 @@ fn main() {
         .setup(move |app| {
             let handle = app.handle().clone();
 
-            // 绑定网关登录过期与风控实时回调（同步清理 SQLite 登录项并通知前端刷新 UI）
             let db_gw = Arc::clone(&db);
             let handle_gw = handle.clone();
             kugou_client.set_gateway_callback(Arc::new(move |ev| match ev {
                 GatewayEvent::AuthExpired(msg) => {
-                    let _ = db_gw.delete_setting("user_token");
-                    let _ = db_gw.delete_setting("user_id");
-                    let _ = db_gw.delete_setting("user_nickname");
-                    let _ = db_gw.delete_setting("user_pic");
-                    let _ = db_gw.delete_setting("user_t1");
+                    db_gw.clear_auth_settings();
                     let _ = handle_gw.emit("auth-expired", ());
                     let _ = handle_gw.emit("player-toast", msg);
                 }
@@ -1186,49 +1149,27 @@ fn main() {
                 }
             }));
 
-            // 系统托盘与 WM_TASKBARCREATED 守护监听
             TrayManager::setup_tray(&handle)?;
 
-            // 注册全局快捷键
             let sc_cfg = ShortcutManager::load_config(&db);
             let _ = ShortcutManager::apply_shortcuts(&handle, &sc_cfg);
 
-            // 主窗口应用 Win11 原生深浅色边框与圆角阴影并恢复多显示器安全坐标
-            let is_dark = resolve_is_dark(&db);
             if let Some(win) = app.get_webview_window("main") {
-                WindowManager::restore_window_bounds(&win, &db);
-                WindowManager::apply_win11_window_style(&win, is_dark);
+                WindowManager::setup_main_window(&win, &handle, &db);
             }
 
-            // 异步启动后台播放守护、恢复断点、刷新登录态、每日静默续期概念版 VIP 与设备 dfid
             let coord_bg = Arc::clone(&coordinator);
             let kugou_bg = Arc::clone(&kugou_client);
             let db_bg = Arc::clone(&db);
             let app_dir_bg = app_dir.clone();
             let handle_bg = handle.clone();
             tauri::async_runtime::spawn(async move {
-                // 启动时静默回收 SQLite WAL 预写日志并清理超过 3 天的 WebView2 HTTP 临时缓存
                 db_bg.checkpoint_wal();
                 let _ = tokio::task::spawn_blocking(move || {
                     purge_webview_temp_cache(&app_dir_bg, 3 * 86_400)
                 })
                 .await;
 
-                // 恢复已保存的音频输出设备偏好
-                if let Some(dev_id) = db_bg.get_setting("audio_device_id") {
-                    if !dev_id.is_empty() {
-                        #[cfg(windows)]
-                        {
-                            let _ = DeviceManager::set_audio_device(
-                                coord_bg.raw_engine().raw_player(),
-                                Some(dev_id),
-                            )
-                            .await;
-                        }
-                    }
-                }
-
-                // 恢复登录凭证并静默刷新 Token / 补全用户资料 / 每日自动领取概念版 VIP
                 let saved_token = db_bg.get_setting("user_token").unwrap_or_default();
                 let saved_uid = db_bg.get_setting("user_id").unwrap_or_default();
                 let saved_t1 = db_bg.get_setting("user_t1");
@@ -1238,17 +1179,10 @@ fn main() {
                         .await;
                     if let Ok(refreshed) = kugou_bg.refresh_login_token().await {
                         if let Some(data) = refreshed.get("data") {
-                            if let Some((new_tk, new_uid, new_t1)) =
-                                persist_login_from_response(&db_bg, data)
-                            {
-                                kugou_bg
-                                    .update_auth(&new_tk, &new_uid, new_t1.as_deref())
-                                    .await;
-                            }
+                            apply_login_response(&db_bg, &kugou_bg, data, None).await;
                         }
                     }
-                    // 每日静默自动签到领取概念版畅听 VIP（统一按东八区日期判断并校验业务状态）
-                    let day_key = kugou::endpoints::current_cn_date_string();
+                    let day_key = current_cn_date_string();
                     if db_bg.get_setting("last_auto_vip_day").as_deref() != Some(day_key.as_str()) {
                         if let Ok(vip_res) = kugou_bg.claim_youth_vip().await {
                             let recv = vip_res.get("receive");
@@ -1260,7 +1194,7 @@ fn main() {
                                 .and_then(|r| r.get("error_code").or_else(|| r.get("errcode")))
                                 .and_then(|v| v.as_i64())
                                 .unwrap_or(-1);
-                            // 业务返回成功或已领取码(131001/20001 等非鉴权失败)才标记今日完成
+                            // 131001: 今日已领取
                             if ok_status || err_code == 131001 {
                                 let _ = db_bg.set_setting("last_auto_vip_day", &day_key);
                                 log_info("已完成今日概念版 VIP 自动签到领取");
@@ -1269,7 +1203,6 @@ fn main() {
                     }
                 }
 
-                // 首次无 dfid 时自动注册虚拟设备指纹
                 if dfid.is_empty() {
                     if let Ok(new_dfid) = kugou_bg.register_dev().await {
                         if !new_dfid.is_empty() {
@@ -1278,7 +1211,6 @@ fn main() {
                     }
                 }
 
-                // 恢复上次播放队列与断点，启动内核事件与低频落盘服务
                 coord_bg.restore_from_db().await;
                 coord_bg.attach_background_services(handle_bg).await;
             });
@@ -1287,27 +1219,17 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
                 let app = window.app_handle().clone();
                 let state = app.state::<AppState>();
-                let close_behavior = state
-                    .db
-                    .get_setting("close_behavior")
-                    .unwrap_or_else(|| "tray".to_string());
-
-                if let Some(ww) = app.get_webview_window(window.label()) {
-                    WindowManager::save_window_bounds(&ww, &state.db);
-                }
-
-                if close_behavior == "exit" {
-                    api.prevent_close();
+                if should_exit_on_close(&state.db) {
                     tauri::async_runtime::spawn(async move {
                         graceful_exit_app(app).await;
                     });
+                } else if let Some(ww) = app.get_webview_window(window.label()) {
+                    WindowManager::destroy_to_tray(&ww, &state.db);
                 } else {
-                    // 架构红线（四.1）：第 2 级窗口休眠——保存坐标后调用 window.destroy() 彻底销毁 WebView2 进程组，后台内存回落至 12~18MB！
-                    api.prevent_close();
                     reset_window_minimized_flag();
-                    log_info("触发第 2 级托盘休眠：执行 window.destroy() 彻底销毁 WebView2 进程组");
                     let _ = window.destroy();
                 }
             } else if let WindowEvent::Moved(_) = event {
@@ -1416,7 +1338,7 @@ fn main() {
             )
         })
         .run(|_app, event| {
-            // 阻止关闭最后一个窗口（window.destroy()）后事件循环自动退出进程，确保托盘零 WebView2 后台常驻！
+            // 阻止 window.destroy() 销毁最后窗口时自动退出进程，维持托盘后台常驻
             if let RunEvent::ExitRequested { api, .. } = event {
                 if !ALLOW_APP_EXIT.load(Ordering::SeqCst) {
                     api.prevent_exit();
@@ -1435,7 +1357,6 @@ fn resolve_storage_dir() -> PathBuf {
         if !custom.is_empty() {
             let custom_path = PathBuf::from(custom);
             if std::fs::create_dir_all(&custom_path).is_ok() {
-                // 若上次更改目录后未正常退出，启动时在打开数据库前完成旧库 WAL 合并与最终数据续迁
                 if let Ok(src_raw) = std::fs::read_to_string(&migrate_marker) {
                     let src_dir = PathBuf::from(src_raw.trim());
                     let src_db = src_dir.join("kuyin.db");

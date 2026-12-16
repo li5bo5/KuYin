@@ -6,7 +6,6 @@
     </div>
 
     <div class="settings-content">
-      <!-- 1. 外观主题与关闭窗口行为 -->
       <div class="setting-card">
         <h3 class="card-title">
           <SvgIcon name="sun" :size="17" />
@@ -35,7 +34,6 @@
         </div>
       </div>
 
-      <!-- 2. 自定义缓存与数据存储位置 -->
       <div class="setting-card">
         <h3 class="card-title">
           <SvgIcon name="folder" :size="17" />
@@ -76,7 +74,6 @@
         </div>
       </div>
 
-      <!-- 3. 原生音频输出与音质 -->
       <div class="setting-card">
         <h3 class="card-title">
           <SvgIcon name="speaker" :size="17" />
@@ -119,7 +116,6 @@
         </div>
       </div>
 
-      <!-- 4. 全局快捷键配置 -->
       <div class="setting-card">
         <h3 class="card-title">
           <SvgIcon name="keyboard" :size="17" />
@@ -162,7 +158,6 @@
         </div>
       </div>
 
-      <!-- 5. 关于酷音与开源仓库 -->
       <div class="setting-card">
         <h3 class="card-title">
           <SvgIcon name="github" :size="17" />

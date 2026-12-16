@@ -4,16 +4,13 @@ export function stripEmTags(text: string): string {
   return text.replace(/<\/?em>/gi, '').trim();
 }
 
-export function normalizeDurationSec(raw: unknown): number {
+function normalizeDurationSec(raw: unknown): number {
   const num = Number(raw);
   if (!Number.isFinite(num) || num <= 0) return 200;
   // 酷狗部分接口返回毫秒 (timelen > 1500)，部分返回秒 (duration <= 1500)
   return num > 1500 ? Math.round(num / 1000) : Math.round(num);
 }
 
-/**
- * 架构红线（五.2）：封面分辨率硬限制，强制将 {size} 替换为 100 或 240 / 400 缩略图
- */
 export function formatSafeCover(
   url: string | undefined | null,
   size: 100 | 240 | 400 = 100
@@ -24,10 +21,7 @@ export function formatSafeCover(
     .replace(/^http:\/\//i, 'https://');
 }
 
-/**
- * 统一将酷狗各业务网关（搜索、每日推荐、新歌、排行榜、私人FM、歌单、专辑）的异构字段映射为标准轻量 Track
- */
-export function mapRawToTrack(item: any): Track | null {
+function mapRawToTrack(item: any): Track | null {
   if (!item || typeof item !== 'object') return null;
 
   const hash: string =
@@ -69,7 +63,6 @@ export function mapRawToTrack(item: any): Track | null {
   rawName = stripEmTags(String(rawName));
   rawSinger = stripEmTags(String(rawSinger));
 
-  // 歌单曲目常见 "歌手 - 歌名" 合并在 name 字段中的情况
   if (!rawSinger && rawName.includes(' - ')) {
     const parts = rawName.split(' - ');
     rawSinger = parts[0].trim();
@@ -139,7 +132,6 @@ export function extractTracksFromResponse(res: any): Track[] {
   } else if (Array.isArray(data?.songlist)) {
     candidates = data.songlist;
   } else if (Array.isArray(data?.lists)) {
-    // 兼容历史日推等返回 data.lists: [{ history_name, date, song_list: [...] }] 的嵌套结构
     if (data.lists.length > 0 && Array.isArray(data.lists[0]?.song_list)) {
       candidates = data.lists[0].song_list;
     } else {
@@ -172,9 +164,6 @@ export interface LyricLine {
   text: string;
 }
 
-/**
- * 解析由 Rust 后端解密并转换为纯文本的 LRC 歌词（兼容多时间戳、无毫秒及变长时间格式）
- */
 export function parseLrcText(raw: string): LyricLine[] {
   const result: LyricLine[] = [];
   if (!raw) return result;

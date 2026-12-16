@@ -133,9 +133,6 @@ watch(
     if (shown) {
       await nextTick();
       updateViewportHeight();
-      if (playerStore.currentTrack && playerStore.lyricLines.length === 0) {
-        playerStore.loadLyricForTrack(playerStore.currentTrack, true);
-      }
       syncFromSnapshot(true);
     } else {
       clearLineTimer();
@@ -188,8 +185,6 @@ onUnmounted(() => {
   right: 0;
   bottom: var(--player-height);
   background: var(--bg-app);
-  backdrop-filter: blur(36px);
-  -webkit-backdrop-filter: blur(36px);
   display: flex;
   flex-direction: column;
   z-index: 85;
@@ -290,7 +285,6 @@ onUnmounted(() => {
   padding: 0 18px;
   border-radius: var(--radius-sm);
   user-select: none;
-  will-change: transform;
 }
 
 .lyric-line:hover {

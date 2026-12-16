@@ -1,11 +1,10 @@
-// 架构红线（六.4）：滚动错误日志记录（单文件上限 5 MB，最多保留 2 个日志文件）
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024; // 单文件硬性上限 5 MB
+const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
 struct LoggerFileState {
     file: Option<File>,
@@ -22,8 +21,7 @@ struct RollingFileLogger {
 
 static GLOBAL_LOGGER: OnceLock<RollingFileLogger> = OnceLock::new();
 
-/// 格式化东八区可读时间戳 `YYYY-MM-DD HH:MM:SS`（零外部 chrono 依赖）
-fn format_cn_timestamp() -> String {
+fn cn_civil_datetime_parts() -> (i64, u64, u64, u64, u64, u64) {
     let secs_cn = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -45,6 +43,16 @@ fn format_cn_timestamp() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d, hour, min, sec)
+}
+
+pub fn current_cn_date_string() -> String {
+    let (year, m, d, _, _, _) = cn_civil_datetime_parts();
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn format_cn_timestamp() -> String {
+    let (year, m, d, hour, min, sec) = cn_civil_datetime_parts();
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}")
 }
 
@@ -55,7 +63,6 @@ impl RollingFileLogger {
         let current_path = log_dir.join("kuyin.log");
         let backup_path = log_dir.join("kuyin.1.log");
 
-        // 清理多余历史日志，确保最多仅保留 2 个日志文件 (kuyin.log 与 kuyin.1.log)
         if let Ok(entries) = fs::read_dir(&log_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -92,7 +99,6 @@ impl RollingFileLogger {
             return;
         };
 
-        // 达到 5MB 时关闭当前句柄并轮转至 kuyin.1.log（自动覆盖旧备份，严控最多 2 个文件）
         if st.current_bytes >= MAX_LOG_FILE_BYTES {
             st.file = None;
             let _ = fs::remove_file(&self.backup_path);

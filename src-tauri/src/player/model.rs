@@ -17,10 +17,10 @@ pub struct Track {
 #[serde(rename_all = "snake_case")]
 pub enum PlaybackMode {
     #[default]
-    Sequence, // 顺序播放
-    Loop,     // 列表循环
-    Single,   // 单曲循环
-    Shuffle,  // 随机播放
+    Sequence,
+    Loop,
+    Single,
+    Shuffle,
 }
 
 impl PlaybackMode {

@@ -1,7 +1,7 @@
 use reqwest::Method;
 use serde_json::{json, Value};
 
-use crate::storage::{log_info, log_warn};
+use crate::storage::{current_cn_date_string, log_info, log_warn};
 
 use super::super::client::{EncryptType, KugouClient, RequestBody, RequestOptions};
 use super::super::config::{
@@ -12,7 +12,6 @@ use super::super::crypto::{
     md5_hex, playlist_aes_decrypt_bytes, playlist_aes_encrypt, rsa_encrypt_pkcs1_v15_lite,
     sha1_hex, sign_params_key,
 };
-use super::current_cn_date_string;
 
 const LITE_T1_KEY: &[u8] = b"5e4ef500e9597fe004bd09a46d8add98";
 const LITE_T1_IV: &[u8] = b"04bd09a46d8add98";
@@ -22,7 +21,37 @@ const LITE_TOKEN_KEY: &[u8] = b"c24f74ca2820225badc01946dba4fdf7";
 const LITE_TOKEN_IV: &[u8] = b"adc01946dba4fdf7";
 
 impl KugouClient {
-    /// 1. 注册虚拟设备获取持久化 24 位 `dfid`（升级至上游最新 `/risk/v3/r_register_dev`）
+    fn build_login_security_fields(
+        &self,
+        now_ms: u64,
+        temp_key: &str,
+        saved_t1: Option<&str>,
+        uppercase_pk: bool,
+    ) -> Result<(String, String, String), String> {
+        let pk_plain = json!({
+            "clienttime_ms": now_ms,
+            "key": temp_key
+        })
+        .to_string();
+        let mut pk = crypto_rsa_encrypt_lite(&pk_plain)?;
+        if uppercase_pk {
+            pk.make_ascii_uppercase();
+        }
+
+        let t1_plain = match saved_t1.filter(|s| !s.is_empty()) {
+            Some(prev) => format!("{prev}|{now_ms}"),
+            None => format!("|{now_ms}"),
+        };
+        let t1 = aes256_cbc_encrypt_hex(t1_plain.as_bytes(), LITE_T1_KEY, LITE_T1_IV)?;
+        let t2_plain = format!(
+            "{}|0f607264fc6318a92b9e13c65db7cd3c|{}|{SERVER_DEV}|{now_ms}",
+            self.guid(),
+            self.mac()
+        );
+        let t2 = aes256_cbc_encrypt_hex(t2_plain.as_bytes(), LITE_T2_KEY, LITE_T2_IV)?;
+        Ok((pk, t1, t2))
+    }
+
     pub async fn register_dev(&self) -> Result<String, String> {
         let (token, userid, _) = self.get_auth_pair().await;
         let uid_num = userid.parse::<u64>().unwrap_or(0);
@@ -103,7 +132,6 @@ impl KugouClient {
         Err("设备注册未返回有效 dfid".to_string())
     }
 
-    /// 2. 扫码登录：获取二维码 key 与官方 `qrcode_img` Base64 图片 (`/v2/qrcode`)
     pub async fn get_qr_key(&self) -> Result<Value, String> {
         let mut opts = RequestOptions::new(Method::GET, "https://login-user.kugou.com", "/v2/qrcode");
         opts.encrypt_type = EncryptType::Web;
@@ -118,7 +146,6 @@ impl KugouClient {
             .insert("srcappid".to_string(), SRCAPPID.to_string());
 
         let mut res = self.request_json(opts).await?;
-        // 自动规范化 qrcode_img 为可直接绑定 <img> 的 data URI
         if let Some(data_obj) = res.get_mut("data").and_then(|d| d.as_object_mut()) {
             if let Some(img_str) = data_obj.get("qrcode_img").and_then(|v| v.as_str()) {
                 if !img_str.is_empty() && !img_str.starts_with("data:image") {
@@ -130,8 +157,6 @@ impl KugouClient {
         Ok(res)
     }
 
-    /// 3. 扫码登录：轮询扫码状态 (`/v2/get_userinfo_qrcode`)
-    ///    status: 0=过期, 1=待扫码, 2=已扫码待确认, 4=授权成功（含 token 与 userid）
     pub async fn check_qr_status(&self, qrcode_key: &str) -> Result<Value, String> {
         let mut opts = RequestOptions::new(
             Method::GET,
@@ -229,7 +254,6 @@ impl KugouClient {
         Ok(ticket)
     }
 
-    /// 3b. 微信开放平台扫码登录：创建微信二维码 (`login_wx_create`，进程内 7000s 缓存票据)
     pub async fn create_wx_qr(&self) -> Result<Value, String> {
         let mut last_err = "生成微信登录二维码失败，请稍后重试".to_string();
         for attempt in 0..2 {
@@ -298,8 +322,6 @@ impl KugouClient {
         Err(last_err)
     }
 
-    /// 3c. 微信开放平台扫码登录：长轮询扫码状态 (`login_wx_check`)
-    ///     wx_errcode: 408=等待扫码, 404=已扫码待确认, 405=已确认(含 wx_code), 402/403=过期或取消
     pub async fn check_wx_qr_status(&self, uuid: &str) -> Result<Value, String> {
         let now_ms = Self::unix_millis().to_string();
         let req = self
@@ -318,7 +340,6 @@ impl KugouClient {
         }
     }
 
-    /// 3d. 微信开放平台扫码登录：用 `wx_code` 换取酷狗概念版登录态 (`/v6/login_by_openplat`)
     pub async fn login_by_wx_code(&self, code: &str) -> Result<Value, String> {
         let wx_oauth: Value = self
             .http_client()
@@ -360,21 +381,8 @@ impl KugouClient {
         })
         .to_string();
         let (enc_params, temp_key) = crypto_aes_encrypt_auto(&plain_payload)?;
-        let pk_plain = json!({
-            "clienttime_ms": now_ms,
-            "key": temp_key
-        })
-        .to_string();
-        let pk = crypto_rsa_encrypt_lite(&pk_plain)?.to_uppercase();
-
-        let t1_plain = format!("|{now_ms}");
-        let t1 = aes256_cbc_encrypt_hex(t1_plain.as_bytes(), LITE_T1_KEY, LITE_T1_IV)?;
-        let t2_plain = format!(
-            "{}|0f607264fc6318a92b9e13c65db7cd3c|{}|{SERVER_DEV}|{now_ms}",
-            self.guid(),
-            self.mac()
-        );
-        let t2 = aes256_cbc_encrypt_hex(t2_plain.as_bytes(), LITE_T2_KEY, LITE_T2_IV)?;
+        let (pk, t1, t2) =
+            self.build_login_security_fields(now_ms, &temp_key, None, true)?;
 
         let mut opts = RequestOptions::new(
             Method::POST,
@@ -401,7 +409,6 @@ impl KugouClient {
         Ok(res)
     }
 
-    /// 4. 发送手机短信验证码 (`/v7/send_mobile_code`，全链路 HTTPS 网关路由)
     pub async fn send_mobile_code(&self, mobile: &str) -> Result<Value, String> {
         let clean_mobile = mobile.trim();
         if clean_mobile.len() != 11 || !clean_mobile.bytes().all(|b| b.is_ascii_digit()) {
@@ -422,7 +429,6 @@ impl KugouClient {
         self.request_json(opts).await
     }
 
-    /// 5. 手机短信验证码登录 (`/v7/login_by_verifycode` + `secu_params` 解密)
     pub async fn login_by_mobile(&self, mobile: &str, code: &str) -> Result<Value, String> {
         let clean_mobile = mobile.trim();
         if clean_mobile.len() != 11 || !clean_mobile.bytes().all(|b| b.is_ascii_digit()) {
@@ -439,22 +445,8 @@ impl KugouClient {
         let (enc_params, temp_key) = crypto_aes_encrypt_auto(&plain_payload)?;
 
         let masked_mobile = format!("{}*****{}", &clean_mobile[0..2], &clean_mobile[10..11]);
-
-        let t1_plain = format!("|{now_ms}");
-        let t1 = aes256_cbc_encrypt_hex(t1_plain.as_bytes(), LITE_T1_KEY, LITE_T1_IV)?;
-        let t2_plain = format!(
-            "{}|0f607264fc6318a92b9e13c65db7cd3c|{}|{SERVER_DEV}|{now_ms}",
-            self.guid(),
-            self.mac()
-        );
-        let t2 = aes256_cbc_encrypt_hex(t2_plain.as_bytes(), LITE_T2_KEY, LITE_T2_IV)?;
-
-        let pk_plain = json!({
-            "clienttime_ms": now_ms,
-            "key": temp_key
-        })
-        .to_string();
-        let pk = crypto_rsa_encrypt_lite(&pk_plain)?.to_uppercase();
+        let (pk, t1, t2) =
+            self.build_login_security_fields(now_ms, &temp_key, None, true)?;
 
         let body = json!({
             "plat": 1,
@@ -489,10 +481,8 @@ impl KugouClient {
         Ok(res)
     }
 
-    /// 6. 账号密码登录 (`/v9/login_by_pwd` + `secu_params` 解密)
     pub async fn login_by_password(&self, username: &str, password: &str) -> Result<Value, String> {
         let now_ms = Self::unix_millis();
-        // 酷狗密码若非 32 位 MD5 则先计算一次 MD5
         let pwd_md5 = if password.trim().len() == 32 && password.chars().all(|c| c.is_ascii_hexdigit()) {
             password.trim().to_lowercase()
         } else {
@@ -506,21 +496,8 @@ impl KugouClient {
         })
         .to_string();
         let (enc_params, temp_key) = crypto_aes_encrypt_auto(&plain_payload)?;
-        let pk_plain = json!({
-            "clienttime_ms": now_ms,
-            "key": temp_key
-        })
-        .to_string();
-        let pk = crypto_rsa_encrypt_lite(&pk_plain)?.to_uppercase();
-
-        let t1_plain = format!("|{now_ms}");
-        let t1 = aes256_cbc_encrypt_hex(t1_plain.as_bytes(), LITE_T1_KEY, LITE_T1_IV)?;
-        let t2_plain = format!(
-            "{}|0f607264fc6318a92b9e13c65db7cd3c|{}|{SERVER_DEV}|{now_ms}",
-            self.guid(),
-            self.mac()
-        );
-        let t2 = aes256_cbc_encrypt_hex(t2_plain.as_bytes(), LITE_T2_KEY, LITE_T2_IV)?;
+        let (pk, t1, t2) =
+            self.build_login_security_fields(now_ms, &temp_key, None, true)?;
 
         let mut opts = RequestOptions::new(
             Method::POST,
@@ -547,7 +524,6 @@ impl KugouClient {
         Ok(res)
     }
 
-    /// 7. 刷新登录令牌 (`/v5/login_by_token`)
     pub async fn refresh_login_token(&self) -> Result<Value, String> {
         let (token, userid, saved_t1) = self.get_auth_pair().await;
         if token.is_empty() || userid == "0" {
@@ -564,25 +540,12 @@ impl KugouClient {
         .to_string();
         let p3 = aes256_cbc_encrypt_hex(p3_plain.as_bytes(), LITE_TOKEN_KEY, LITE_TOKEN_IV)?;
         let (enc_params, temp_key) = crypto_aes_encrypt_auto("{}")?;
-        let pk_plain = json!({
-            "clienttime_ms": now_ms,
-            "key": temp_key
-        })
-        .to_string();
-        let pk = crypto_rsa_encrypt_lite(&pk_plain)?;
-
-        let t1_plain = if saved_t1.is_empty() {
-            format!("|{now_ms}")
-        } else {
-            format!("{saved_t1}|{now_ms}")
-        };
-        let t1 = aes256_cbc_encrypt_hex(t1_plain.as_bytes(), LITE_T1_KEY, LITE_T1_IV)?;
-        let t2_plain = format!(
-            "{}|0f607264fc6318a92b9e13c65db7cd3c|{}|{SERVER_DEV}|{now_ms}",
-            self.guid(),
-            self.mac()
-        );
-        let t2 = aes256_cbc_encrypt_hex(t2_plain.as_bytes(), LITE_T2_KEY, LITE_T2_IV)?;
+        let (pk, t1, t2) = self.build_login_security_fields(
+            now_ms,
+            &temp_key,
+            Some(saved_t1.as_str()),
+            false,
+        )?;
 
         let mut opts = RequestOptions::new(
             Method::POST,
@@ -633,13 +596,11 @@ impl KugouClient {
         }
     }
 
-    /// 8. 每日自动签到领取概念版 VIP + 自动升级 VIP 闭环
     pub async fn claim_youth_vip(&self) -> Result<Value, String> {
         let (_, userid, _) = self.get_auth_pair().await;
         let uid_num = userid.parse::<u64>().unwrap_or(0);
         let receive_day = current_cn_date_string();
 
-        // 步骤 1：领取概念版每日畅听 VIP（补齐上游必填的 receive_day）
         let mut opts1 = RequestOptions::new(
             Method::POST,
             "https://gateway.kugou.com",
@@ -657,7 +618,6 @@ impl KugouClient {
         ));
         let res1 = self.request_json(opts1).await?;
 
-        // 步骤 2：升级为概念版全曲库 VIP 奖励
         let mut opts2 = RequestOptions::new(
             Method::POST,
             "https://gateway.kugou.com",
@@ -675,7 +635,6 @@ impl KugouClient {
         }))
     }
 
-    /// 查询概念版 VIP 详情状态 (`/v1/get_union_vip`)
     pub async fn get_vip_detail(&self) -> Result<Value, String> {
         let mut opts = RequestOptions::new(
             Method::GET,

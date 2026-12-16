@@ -1,7 +1,6 @@
 pub mod shortcut;
 pub mod smtc;
 pub mod tray;
-#[cfg(windows)]
 pub mod tray_menu;
 pub mod window;
 

@@ -1,6 +1,5 @@
 <template>
   <footer class="player-bar" @wheel.prevent="handleWheelVolume">
-    <!-- 左下角歌曲信息区：点击封面直接展开/收起歌词（已按要求取消原“词”按钮） -->
     <div class="track-info">
       <div
         class="track-cover-box"
@@ -42,7 +41,6 @@
       </div>
     </div>
 
-    <!-- 中间核心播放控制与进度条（整洁三键，无“词”按钮） -->
     <div class="playback-controls">
       <div class="button-group">
         <button class="ctrl-icon-btn" @click="playerStore.previous" title="上一首">
@@ -83,7 +81,6 @@
       </div>
     </div>
 
-    <!-- 右侧：播放模式下拉框 + 音质选择下拉框 + 音量 + 播放队列 -->
     <div class="volume-controls">
       <FluentSelect
         class="mode-select"
@@ -334,8 +331,6 @@ function formatTime(ms: number): string {
   justify-content: space-between;
   padding: 0 16px;
   gap: 12px;
-  backdrop-filter: blur(25px);
-  -webkit-backdrop-filter: blur(25px);
   z-index: 90;
 }
 

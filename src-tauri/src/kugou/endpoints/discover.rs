@@ -8,7 +8,6 @@ use super::super::config::{LITE_APPID, LITE_CLIENTVER};
 use super::super::crypto::sign_params_key;
 
 impl KugouClient {
-    /// 13. 全曲库防抖取消搜索 (`/v2/search/song` / `/v1/search/album` / `/v1/search/{type}`)
     pub async fn search_music(
         &self,
         keyword: &str,
@@ -65,7 +64,6 @@ impl KugouClient {
         self.request_json(opts).await
     }
 
-    /// 14. 每日推荐歌曲 (`/everyday_song_recommend`)；未登录或为空时回退至概念版私人专属好歌卡片 (`card_id=3001`)
     pub async fn get_daily_recommend(&self, refresh: bool) -> Result<Value, String> {
         let (_, userid, _) = self.get_auth_pair().await;
         let uid_num = userid.parse::<u64>().unwrap_or(0);
@@ -103,8 +101,6 @@ impl KugouClient {
         self.get_youth_card_recommend(3001, None, 30, refresh).await
     }
 
-    /// 14b. 历史每日推荐 (`/everyday/api/v1/get_history`)
-    ///      mode = "list" 获取往期推荐日期列表；mode = "song" 传 history_name + date 获取指定日期完整曲单
     pub async fn get_daily_history(
         &self,
         mode: &str,
@@ -143,8 +139,6 @@ impl KugouClient {
         self.request_json(opts).await
     }
 
-    /// 15. 概念版专属推荐卡片 (`/youth/v1/song/single_card_recommend` 与曲风盲盒 `/youth/v1/song/tag_card_recommend`)
-    ///     3001=私人专属, 3004=小众宝藏佳作, 3005=潮流尝鲜, 3006=VIP专属推荐, 3014=TA也喜欢, 3103=曲风盲盒
     pub async fn get_youth_card_recommend(
         &self,
         card_id: u32,
@@ -187,7 +181,6 @@ impl KugouClient {
         self.request_json(opts).await
     }
 
-    /// 15b. 概念版免费听 AI 推荐曲单 (`/concepts/v1/ai/recommend_song`)
     pub async fn get_free_listen_songs(&self, refresh: bool) -> Result<Value, String> {
         let mut opts = RequestOptions::new(
             Method::POST,
@@ -206,7 +199,6 @@ impl KugouClient {
         self.request_json(opts).await
     }
 
-    /// 16. 精选歌单广场推荐 (`/v2/special_recommend`)
     pub async fn get_top_playlists(
         &self,
         page: u32,
@@ -258,7 +250,6 @@ impl KugouClient {
         self.request_json(opts).await
     }
 
-    /// 17. 私人 FM 电台推荐 (`/v2/personal_recommend`)，支持多模式、不喜欢上报与续播去重参数
     pub async fn get_personal_fm_opts(
         &self,
         mode: &str,
@@ -328,7 +319,6 @@ impl KugouClient {
         self.request_json(opts).await
     }
 
-    /// 17b. 分类/场景电台频道全量列表 (`/v1/class_fm_song`)
     pub async fn get_fm_classes(&self) -> Result<Value, String> {
         let (_, userid, _) = self.get_auth_pair().await;
         let uid_num = userid.parse::<u64>().unwrap_or(0);
@@ -357,7 +347,6 @@ impl KugouClient {
         self.request_json(opts).await
     }
 
-    /// 17c. 指定分类/场景电台的曲目分页续拉 (`/v1/app_song_list_offset`)
     pub async fn get_fm_class_songs(
         &self,
         fmid: &str,
@@ -396,7 +385,6 @@ impl KugouClient {
         self.request_json(opts).await
     }
 
-    /// 18. 排行榜列表 (`/ocean/v6/rank/list`) 与榜单曲目 (`/openapi/kmr/v2/rank/audio`)
     pub async fn get_rankings(&self, refresh: bool) -> Result<Value, String> {
         let mut opts = RequestOptions::new(
             Method::GET,
@@ -442,7 +430,6 @@ impl KugouClient {
     }
 
 
-    /// 搜索实时联想建议 (`/v2/getSearchTip`，绑定独立 CancellationToken 取消旧输入请求)
     pub async fn get_search_suggest(&self, keyword: &str) -> Result<Value, String> {
         let kw = keyword.trim();
         if kw.is_empty() {

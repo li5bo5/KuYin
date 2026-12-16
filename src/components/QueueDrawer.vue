@@ -22,7 +22,6 @@
         当前播放队列为空
       </div>
 
-      <!-- 超过 20 首自动启用每页 20 首翻页，且屏内挂载 DOM 严格 ≤ 20 行 -->
       <div v-else class="queue-list">
         <div
           v-for="(item, i) in pagedQueueItems"
@@ -168,7 +167,6 @@ onUnmounted(() => {
   height: 100%;
   background: var(--bg-player);
   border-left: 1px solid var(--border-subtle);
-  backdrop-filter: blur(28px);
   display: flex;
   flex-direction: column;
   padding: 16px;

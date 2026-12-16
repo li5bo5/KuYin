@@ -42,7 +42,6 @@ impl ShortcutManager {
         ShortcutConfig::default()
     }
 
-    /// 注册或热更新全局快捷键，自动捕获热键冲突并返回冲突列表供界面提示
     pub fn apply_shortcuts(app: &AppHandle, cfg: &ShortcutConfig) -> Result<Vec<String>, String> {
         let gs = app.global_shortcut();
         let _ = gs.unregister_all();
@@ -81,9 +80,7 @@ impl ShortcutManager {
                                 && !win.is_minimized().unwrap_or(false)
                             {
                                 let state = h.state::<AppState>();
-                                WindowManager::save_window_bounds(&win, &state.db);
-                                crate::reset_window_minimized_flag();
-                                let _ = win.destroy();
+                                WindowManager::destroy_to_tray(&win, &state.db);
                                 return;
                             }
                         }

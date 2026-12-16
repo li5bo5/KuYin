@@ -71,7 +71,6 @@ impl PlaybackQueue {
         &self.tracks
     }
 
-    /// 单曲立即播放：若已在队列中则直接定位到对应索引，否则插入到当前播放曲目之后并定位（保留随机序列上下文）
     pub fn select_or_insert(&mut self, track: Track) -> usize {
         self.pending_next_count = 0;
         if let Some(pos) = self
@@ -126,7 +125,6 @@ impl PlaybackQueue {
         }
     }
 
-    /// 单曲「下一首播放」：按先进先出（FIFO）顺序插入当前播放曲目之后的待插队尾部，不切歌；在随机/单曲循环下确保按插入顺序优先播放
     pub fn insert_next(&mut self, track: Track) {
         if self.mode == PlaybackMode::Shuffle {
             self.ensure_shuffle_consistent();
@@ -167,7 +165,6 @@ impl PlaybackQueue {
         }
     }
 
-    /// 单曲「添加到队列」：仅追加到队列末尾，不切歌；返回是否为净新增曲目
     pub fn append_one(&mut self, track: Track) -> bool {
         if self.mode == PlaybackMode::Shuffle {
             self.ensure_shuffle_consistent();
@@ -197,7 +194,6 @@ impl PlaybackQueue {
         net_added
     }
 
-    /// 歌单/列表「添加队列」：将所有歌曲追加到队列末尾，不切歌，返回实际净新增曲目数
     pub fn append_tracks(&mut self, new_tracks: Vec<Track>) -> usize {
         if new_tracks.is_empty() {
             return 0;
@@ -246,7 +242,6 @@ impl PlaybackQueue {
         let prev_curr = self.current_index;
         let was_current = prev_curr == Some(index);
 
-        // 若移除了位于待插队窗口内的曲目，同步递减 pending_next_count
         if let Some(curr) = prev_curr {
             if was_current {
                 self.pending_next_count = 0;
@@ -312,7 +307,6 @@ impl PlaybackQueue {
         self.remove_index_internal(index)
     }
 
-    /// FM 无限流场景头部裁剪：当已播历史超出阈值时裁掉最旧曲目（保留最近 `keep_played` 首供「上一首」回退）
     pub fn trim_played_head(&mut self, trigger_index: usize, keep_played: usize) -> usize {
         let Some(curr) = self.current_index else {
             return 0;
@@ -340,7 +334,6 @@ impl PlaybackQueue {
         self.pending_next_count = 0;
     }
 
-    /// 调整队列中歌曲顺序并同步修正当前播放索引
     pub fn move_item(&mut self, from: usize, to: usize) {
         let len = self.tracks.len();
         if from >= len || to >= len || from == to {
@@ -376,7 +369,6 @@ impl PlaybackQueue {
         }
     }
 
-    /// 更新队列中指定曲目的封面 URL（用于异步元数据补齐）
     pub fn update_track_cover(&mut self, hash: &str, cover_url: &str) {
         for t in &mut self.tracks {
             if t.hash.eq_ignore_ascii_case(hash) && t.cover_url.as_deref().unwrap_or("").is_empty() {
@@ -385,7 +377,6 @@ impl PlaybackQueue {
         }
     }
 
-    /// 自然播放结束时的下一首（若用户显式设置了「下一首播放」则优先消费；单曲循环返回当前曲目；顺序播放到队尾停止）
     pub fn next_on_ended(&mut self) -> Option<Track> {
         if self.tracks.is_empty() {
             return None;
@@ -403,7 +394,6 @@ impl PlaybackQueue {
         ))
     }
 
-    /// 当前曲目全部品质重试后仍无法播放时，按当前播放规则跳过至下一首（避免单曲循环原地死锁）
     pub fn next_on_skip(&mut self) -> Option<Track> {
         if self.tracks.len() <= 1 {
             return None;
@@ -413,7 +403,6 @@ impl PlaybackQueue {
         self.advance_next(wrap)
     }
 
-    /// 用户手动点击「下一首」（即使单曲循环也切换到下一首）
     pub fn next_manual(&mut self) -> Option<Track> {
         if self.tracks.is_empty() {
             return None;
@@ -437,7 +426,6 @@ impl PlaybackQueue {
             if !wrap_around {
                 return None;
             }
-            // 一轮随机序列播完绕回时重新洗牌（并避免与上一轮最后一首相同）
             let last_idx = self.current_index;
             self.reshuffle();
             if self.shuffle_indices.len() > 1 && Some(self.shuffle_indices[0]) == last_idx {
@@ -534,7 +522,6 @@ impl PlaybackQueue {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x9e3779b97f4a7c15);
 
-        // Fisher-Yates 随机洗牌（保留当前播放曲目在首位避免立即重复）
         for i in (1..len).rev() {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             let j = (seed as usize) % (i + 1);
@@ -587,14 +574,11 @@ mod tests {
         q.set_queue(vec![mk_track("1"), mk_track("2")], Some(0));
         q.insert_next(mk_track("A"));
         q.insert_next(mk_track("B"));
-        // FIFO: 1 -> A -> B -> 2
         assert_eq!(q.get_tracks()[1].hash, "hash_A");
         assert_eq!(q.get_tracks()[2].hash, "hash_B");
-        // 移除待播插队项 A 后，pending_next_count 同步递减
         let out = q.remove_at(1);
         assert!(!out.was_current);
         assert_eq!(q.next_on_ended().unwrap().hash, "hash_B");
-        // 插队消费完后恢复单曲循环
         assert_eq!(q.next_on_ended().unwrap().hash, "hash_B");
     }
 

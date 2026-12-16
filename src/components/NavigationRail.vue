@@ -20,7 +20,6 @@ import SvgIcon from './SvgIcon.vue';
 
 const appStore = useAppStore();
 
-// 按用户需求：推荐与 FM 已统一并入「发现」，「设置」位于右上角用户信息右侧
 const navList: Array<{ tab: NavTab; label: string; icon: string }> = [
   { tab: 'discover', label: '发现', icon: 'compass' },
   { tab: 'rankings', label: '榜单', icon: 'trophy' },
@@ -39,7 +38,6 @@ const navList: Array<{ tab: NavTab; label: string; icon: string }> = [
   flex-direction: column;
   align-items: center;
   padding: 12px 0;
-  backdrop-filter: blur(20px);
 }
 
 .nav-items {

@@ -10,8 +10,13 @@ use crate::storage::{log_debug, log_error, log_info, log_warn};
 use super::super::model::{PlaybackMode, Track};
 use super::PlaybackCoordinator;
 
+enum FmAdvanceKind {
+    Ended,
+    Manual,
+    Skip,
+}
+
 impl PlaybackCoordinator {
-    /// 恢复播放或首次按需换链续播
     pub async fn resume_or_play(&self) -> Result<(), String> {
         self.paused_by_zero_volume.store(false, Ordering::SeqCst);
         self.clear_external_auto_pause(true);
@@ -20,7 +25,6 @@ impl PlaybackCoordinator {
             let target_vol = self.engine.get_user_volume().await;
             let _ = self.engine.set_volume(target_vol).await;
             self.engine.play().await?;
-            #[cfg(windows)]
             SmtcManager::update_playback_status(self.engine.raw_player(), true);
             return Ok(());
         }
@@ -49,13 +53,11 @@ impl PlaybackCoordinator {
         self.engine.pause().await?;
         let target_vol = self.engine.get_user_volume().await;
         let _ = self.engine.set_volume(target_vol).await;
-        #[cfg(windows)]
         SmtcManager::update_playback_status(self.engine.raw_player(), false);
         self.persist_snapshot_now().await;
         Ok(())
     }
 
-    /// 统一播放/暂停切换（结合播放意图，避免换链缓冲空窗期误判为继续播放）
     pub async fn toggle_play_pause(&self) -> Result<(), String> {
         if self.desired_playing.load(Ordering::SeqCst) || self.engine.get_progress().await.is_playing {
             self.pause().await
@@ -75,7 +77,6 @@ impl PlaybackCoordinator {
         Ok(())
     }
 
-    /// 调整音量/静音（精准音量联动：仅由播放态拉至 0 触发的自动暂停，在拉高音量时自动恢复；手动暂停或音频避让暂停期不误播）
     pub async fn set_volume(&self, volume: f64) -> Result<(), String> {
         let prev_vol = self.engine.get_user_volume().await;
         let clamped = volume.clamp(0.0, 1.0);
@@ -111,7 +112,6 @@ impl PlaybackCoordinator {
         };
         self.db.set_setting("audio_quality", &normalized)?;
 
-        // 若当前已有激活音频源且切换了新音质，立即以新音质重新换链并无缝 Seek 到原进度
         if prev != normalized && self.has_active_source.load(Ordering::SeqCst) {
             let current_opt = {
                 let q = self.queue.lock().await;
@@ -127,7 +127,100 @@ impl PlaybackCoordinator {
         Ok(())
     }
 
-    /// 播放单曲（显式触发播放动作：退出 FM 模式，若不在队列则插入队列并立即开始播放）
+    pub(super) fn prepare_fresh_playback(&self) {
+        self.consecutive_failures.store(0, Ordering::SeqCst);
+        self.paused_by_zero_volume.store(false, Ordering::SeqCst);
+        self.clear_external_auto_pause(true);
+        self.set_desired_playing(true);
+    }
+
+    async fn record_failure_or_trip(&self, trip_msg: &str) -> Option<u32> {
+        let fails = self.consecutive_failures.fetch_add(1, Ordering::SeqCst) + 1;
+        if fails >= 5 {
+            log_error(trip_msg);
+            self.emit_toast(trip_msg);
+            self.set_desired_playing(false);
+            let _ = self.engine.pause().await;
+            SmtcManager::update_playback_status(self.engine.raw_player(), false);
+            return None;
+        }
+        Some(fails)
+    }
+
+    async fn resolve_next_track(
+        &self,
+        kind: FmAdvanceKind,
+        last_hash_override: Option<&str>,
+        playtime_sec: Option<u64>,
+        is_overplay: bool,
+    ) -> Option<Track> {
+        let fm_active = self.fm.lock().await.active;
+        if fm_active {
+            let (curr_idx, len, mode, curr_track) = {
+                let q = self.queue.lock().await;
+                (
+                    q.get_current_index(),
+                    q.len(),
+                    q.get_mode(),
+                    q.get_current_track(),
+                )
+            };
+
+            if matches!(kind, FmAdvanceKind::Ended) && mode == PlaybackMode::Single {
+                return curr_track;
+            }
+
+            let hash_owned = last_hash_override
+                .map(str::to_string)
+                .or_else(|| curr_track.as_ref().map(|t| t.hash.clone()));
+
+            let pt_sec = match playtime_sec {
+                Some(s) => s,
+                None => match kind {
+                    FmAdvanceKind::Ended => {
+                        curr_track.as_ref().map(|t| t.duration as u64).unwrap_or(0)
+                    }
+                    FmAdvanceKind::Manual => self.engine.get_progress().await.position_ms / 1000,
+                    FmAdvanceKind::Skip => 0,
+                },
+            };
+
+            if matches!(kind, FmAdvanceKind::Skip) {
+                let _ = self
+                    .replenish_fm_if_needed(true, hash_owned.as_deref(), pt_sec, is_overplay)
+                    .await;
+            } else {
+                let at_tail = match curr_idx {
+                    Some(i) => i + 1 >= len,
+                    None => true,
+                };
+                let remain = match curr_idx {
+                    Some(i) if len > i + 1 => (len - 1 - i) as u32,
+                    _ => 0,
+                };
+                if at_tail || remain <= 2 {
+                    let _ = self
+                        .replenish_fm_if_needed(
+                            at_tail,
+                            hash_owned.as_deref(),
+                            pt_sec,
+                            is_overplay,
+                        )
+                        .await;
+                }
+            }
+
+            return self.advance_fm_next_track(kind).await;
+        }
+
+        let mut q = self.queue.lock().await;
+        match kind {
+            FmAdvanceKind::Ended => q.next_on_ended(),
+            FmAdvanceKind::Manual => q.next_manual(),
+            FmAdvanceKind::Skip => q.next_on_skip(),
+        }
+    }
+
     pub async fn play_track(&self, track: Track) -> Result<(), String> {
         {
             let mut fm = self.fm.lock().await;
@@ -138,14 +231,10 @@ impl PlaybackCoordinator {
             q.select_or_insert(track.clone());
         }
         self.queue_dirty.store(true, Ordering::SeqCst);
-        self.paused_by_zero_volume.store(false, Ordering::SeqCst);
-        self.clear_external_auto_pause(true);
-        self.set_desired_playing(true);
-        self.consecutive_failures.store(0, Ordering::SeqCst);
+        self.prepare_fresh_playback();
         self.load_and_play_internal(track, 0, true).await
     }
 
-    /// 按队列索引跳转（显式触发播放动作：立即开始播放选中曲目）
     pub async fn play_at_index(&self, index: usize) -> Result<(), String> {
         let target = {
             let mut q = self.queue.lock().await;
@@ -153,10 +242,7 @@ impl PlaybackCoordinator {
             q.get_current_track()
         };
         if let Some(track) = target {
-            self.paused_by_zero_volume.store(false, Ordering::SeqCst);
-            self.clear_external_auto_pause(true);
-            self.set_desired_playing(true);
-            self.consecutive_failures.store(0, Ordering::SeqCst);
+            self.prepare_fresh_playback();
             self.load_and_play_internal(track, 0, true).await
         } else {
             Err("无效的队列索引".to_string())
@@ -171,7 +257,6 @@ impl PlaybackCoordinator {
         }
     }
 
-    /// 核心非递归切歌、三级音质 × 各重试 2 次自动轮转与连续 5 首熔断循环（需求 #11, #12 + 架构红线六.1 ~ 六.3）
     pub(super) async fn load_and_play_internal(
         &self,
         initial_track: Track,
@@ -196,7 +281,6 @@ impl PlaybackCoordinator {
                 candidate.name, candidate.singer, candidate.hash, preferred_quality
             ));
 
-            // 先查询 `/v2/get_res_privilege/lite` 提取 128K MP3 / 320K MP3 / FLAC 各自独立的音源 hash
             let priv_hashes = self
                 .kugou
                 .get_privilege_hash_map(
@@ -214,7 +298,7 @@ impl PlaybackCoordinator {
             let want_play_before = self.desired_playing.load(Ordering::SeqCst);
 
             if !want_play_before {
-                self.engine.ramp_raw_volume(0.0, 0.0, 10).await;
+                self.engine.mute_raw_volume();
             } else if self.has_active_source.load(Ordering::SeqCst) {
                 self.engine.ramp_raw_volume(target_vol, 0.0, 140).await;
             }
@@ -223,7 +307,6 @@ impl PlaybackCoordinator {
             let mut active_stream_url = None;
             let mut remaining_backups = VecDeque::new();
 
-            // 外层遍历全部 3 种歌曲品质；内层每个品质执行「初次尝试 + 失败重试 2 次」
             'quality_loop: for (q_idx, &q) in quality_chain.iter().enumerate() {
                 if cancel_token.is_cancelled() {
                     return Ok(());
@@ -332,7 +415,6 @@ impl PlaybackCoordinator {
                     rt.reauth_attempted = false;
                 }
 
-                // 若当前处于 FM 模式，更新预览曲目并记录已播哈希
                 {
                     let mut fm = self.fm.lock().await;
                     if fm.active {
@@ -341,27 +423,21 @@ impl PlaybackCoordinator {
                     }
                 }
 
-                #[cfg(windows)]
-                {
-                    let _ = SmtcManager::update_metadata(
-                        self.engine.raw_player(),
-                        &candidate.name,
-                        &candidate.singer,
-                        candidate.cover_url.as_deref(),
-                    );
-                    SmtcManager::update_playback_status(
-                        self.engine.raw_player(),
-                        final_should_play,
-                    );
-                }
+                let _ = SmtcManager::update_metadata(
+                    self.engine.raw_player(),
+                    &candidate.name,
+                    &candidate.singer,
+                    candidate.cover_url.as_deref(),
+                );
+                SmtcManager::update_playback_status(self.engine.raw_player(), final_should_play);
 
-                // 异步写入历史、补齐缺失封面、缓存托盘 40x40 缩略图、上报云端听歌记录与低频快照
                 let db = Arc::clone(&self.db);
                 let kugou_meta = Arc::clone(&self.kugou);
                 let queue_meta = Arc::clone(&self.queue);
                 let queue_dirty_meta = Arc::clone(&self.queue_dirty);
                 let engine_meta = Arc::clone(&self.engine);
                 let tray_cover_meta = Arc::clone(&self.tray_cover_bgra);
+                let meta_cancel = cancel_token.clone();
                 let hist_track = candidate.clone();
                 tokio::spawn(async move {
                     let mut final_cover = hist_track.cover_url.clone();
@@ -374,8 +450,7 @@ impl PlaybackCoordinator {
                                 q.update_track_cover(&hist_track.hash, &fetched_cover);
                                 queue_dirty_meta.store(true, Ordering::SeqCst);
                             }
-                            #[cfg(windows)]
-                            {
+                            if !meta_cancel.is_cancelled() {
                                 let _ = SmtcManager::update_metadata(
                                     engine_meta.raw_player(),
                                     &hist_track.name,
@@ -387,27 +462,24 @@ impl PlaybackCoordinator {
                         }
                     }
 
-                    if let Some(ref url) = final_cover {
-                        if !url.is_empty() {
-                            if let Some(bgra) = kugou_meta.fetch_cover_bgra_thumb(url, 40).await {
-                                let mut cg = tray_cover_meta.lock().await;
-                                *cg = Some((hist_track.hash.clone(), bgra));
+                    if !meta_cancel.is_cancelled() {
+                        if let Some(ref url) = final_cover {
+                            if !url.is_empty() {
+                                if let Some(bgra) = kugou_meta.fetch_cover_bgra_thumb(url, 40).await
+                                {
+                                    if !meta_cancel.is_cancelled() {
+                                        let mut cg = tray_cover_meta.lock().await;
+                                        *cg = Some((hist_track.hash.clone(), bgra));
+                                    }
+                                }
                             }
+                        } else {
+                            let mut cg = tray_cover_meta.lock().await;
+                            *cg = None;
                         }
-                    } else {
-                        let mut cg = tray_cover_meta.lock().await;
-                        *cg = None;
                     }
 
-                    let _ = db.record_history(
-                        &hist_track.hash,
-                        &hist_track.name,
-                        &hist_track.singer,
-                        hist_track.album_id.as_deref(),
-                        hist_track.album_audio_id,
-                        hist_track.duration,
-                        final_cover.as_deref(),
-                    );
+                    let _ = db.record_history(&hist_track, final_cover.as_deref());
 
                     if let Some(mxid) = hist_track.album_audio_id {
                         if mxid > 0 {
@@ -419,50 +491,23 @@ impl PlaybackCoordinator {
                 return Ok(());
             }
 
-            // 全部 3 种品质均重试 2 次后仍不能播放：先检查是否已被暂停，若仍在播放意图内则递增失败计数并检查 5 次熔断红线
             let _ = self.engine.set_volume(target_vol).await;
             if !self.desired_playing.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            let fails = self.consecutive_failures.fetch_add(1, Ordering::SeqCst) + 1;
-            if fails >= 5 {
-                let msg = "已连续 5 首歌曲全部品质重试均失败，已触发熔断停止自动切歌";
-                log_error(msg);
-                self.emit_toast(msg).await;
-                self.set_desired_playing(false);
-                let _ = self.engine.pause().await;
-                #[cfg(windows)]
-                SmtcManager::update_playback_status(self.engine.raw_player(), false);
-                return Err(msg.to_string());
-            }
+            let trip_msg = "已连续 5 首歌曲全部品质重试均失败，已触发熔断停止自动切歌";
+            let Some(fails) = self.record_failure_or_trip(trip_msg).await else {
+                return Err(trip_msg.to_string());
+            };
 
             self.emit_toast(&format!(
                 "《{}》各音质重试均不可播，已自动跳过 ({fails}/5)",
                 candidate.name
-            ))
-            .await;
+            ));
 
-            // FM 模式下临近队尾先自动续拉，确保跳过不可播曲目时不回绕重播
-            let fm_active = self.fm.lock().await.active;
-            if fm_active {
-                let _ = self.replenish_fm_if_needed(true, Some(&candidate.hash), 0, false).await;
-            }
-
-            // 根据当前播放规则取下一首继续循环尝试（无异步递归）
-            let next_opt = {
-                let mut q = self.queue.lock().await;
-                if fm_active {
-                    let next_idx = q.get_current_index().map(|i| i + 1).unwrap_or(0);
-                    if next_idx < q.len() {
-                        q.set_current_index(Some(next_idx));
-                        q.get_current_track()
-                    } else {
-                        q.next_on_skip()
-                    }
-                } else {
-                    q.next_on_skip()
-                }
-            };
+            let next_opt = self
+                .resolve_next_track(FmAdvanceKind::Skip, Some(&candidate.hash), Some(0), false)
+                .await;
 
             match next_opt {
                 Some(next_t) if next_t.hash != candidate.hash => {
@@ -479,99 +524,24 @@ impl PlaybackCoordinator {
     }
 
     pub(super) async fn handle_media_ended(&self) {
-        let fm_active = self.fm.lock().await.active;
-        let ended_track = {
-            let q = self.queue.lock().await;
-            q.get_current_track()
-        };
-
-        if fm_active {
-            let (curr_idx, len, mode) = {
-                let q = self.queue.lock().await;
-                (q.get_current_index(), q.len(), q.get_mode())
-            };
-
-            if mode == PlaybackMode::Single {
-                if let Some(track) = ended_track {
-                    let _ = self.load_and_play_internal(track, 0, true).await;
-                }
-                return;
-            }
-
-            let at_tail = match curr_idx {
-                Some(i) => i + 1 >= len,
-                None => true,
-            };
-            let remain = match curr_idx {
-                Some(i) if len > i + 1 => (len - 1 - i) as u32,
-                _ => 0,
-            };
-
-            if at_tail {
-                // 已播完本批最后一首：同步拉取下一批新歌并追加，杜绝循环重播这 5 首
-                let _ = self
-                    .replenish_fm_if_needed(
-                        true,
-                        ended_track.as_ref().map(|t| t.hash.as_str()),
-                        ended_track.as_ref().map(|t| t.duration as u64).unwrap_or(0),
-                        true,
-                    )
-                    .await;
-            } else if remain <= 2 {
-                // 临近队尾：提前追加下一批新歌，保证无缝续播
-                let _ = self
-                    .replenish_fm_if_needed(
-                        false,
-                        ended_track.as_ref().map(|t| t.hash.as_str()),
-                        ended_track.as_ref().map(|t| t.duration as u64).unwrap_or(0),
-                        true,
-                    )
-                    .await;
-            }
-
-            let next_track = {
-                let mut q = self.queue.lock().await;
-                let target_idx = curr_idx.map(|i| i + 1).unwrap_or(0);
-                if target_idx < q.len() {
-                    q.set_current_index(Some(target_idx));
-                    q.get_current_track()
-                } else {
-                    q.next_on_ended()
-                }
-            };
-
-            if let Some(track) = next_track {
-                let _ = self.load_and_play_internal(track, 0, true).await;
-            } else {
-                self.set_desired_playing(false);
-                let _ = self.engine.pause().await;
-                #[cfg(windows)]
-                SmtcManager::update_playback_status(self.engine.raw_player(), false);
-                self.persist_snapshot_now().await;
-            }
-            return;
-        }
-
-        let next_track = {
-            let mut q = self.queue.lock().await;
-            q.next_on_ended()
-        };
+        let next_track = self
+            .resolve_next_track(FmAdvanceKind::Ended, None, None, true)
+            .await;
 
         if let Some(track) = next_track {
             let _ = self.load_and_play_internal(track, 0, true).await;
         } else {
-            log_info("顺序播放队列已到达末尾");
+            if !self.fm.lock().await.active {
+                log_info("顺序播放队列已到达末尾");
+            }
             self.set_desired_playing(false);
             let _ = self.engine.pause().await;
-            #[cfg(windows)]
             SmtcManager::update_playback_status(self.engine.raw_player(), false);
             self.persist_snapshot_now().await;
         }
     }
 
-    /// 架构红线（六.3）：主链失败切 backup_url + Seek；403 签名过期自动重签换链 + Seek 断点续播；严格尊重用户暂停意图
     pub(super) async fn handle_media_failed(&self, reason: String) {
-        // 若用户指定了音频输出设备，先检查该设备是否已断开/离线；若是硬件断开导致的流中断，立即暂停并释放失效拓扑等待重连
         if let Some(target_id) = self.watched_device_id.lock().await.clone() {
             if !self.watched_device_online.load(Ordering::SeqCst)
                 || !DeviceManager::is_device_online(&target_id).await
@@ -587,7 +557,6 @@ impl PlaybackCoordinator {
 
         let resume_ms = self.last_known_pos_ms.load(Ordering::SeqCst);
         if !self.desired_playing.load(Ordering::SeqCst) {
-            // 用户已手动暂停或休眠前处于暂停态：仅保存断点并标记当前源失效，绝不擅自起播
             self.pending_resume_ms.store(resume_ms, Ordering::SeqCst);
             self.has_active_source.store(false, Ordering::SeqCst);
             log_warn(&format!(
@@ -600,7 +569,6 @@ impl PlaybackCoordinator {
             "检测到媒体流中断 ({reason})，尝试在 {resume_ms}ms 处执行无缝容灾恢复..."
         ));
 
-        // 第 1 级容灾：绑定取消令牌依次尝试全部备用 CDN 地址，并定位到中断进度
         let cancel_token = self.next_switch_token().await;
         loop {
             if cancel_token.is_cancelled() || !self.desired_playing.load(Ordering::SeqCst) {
@@ -636,7 +604,6 @@ impl PlaybackCoordinator {
                     let mut rt = self.runtime.lock().await;
                     rt.active_url = Some(backup_url);
                 }
-                #[cfg(windows)]
                 SmtcManager::update_playback_status(self.engine.raw_player(), final_play);
                 log_info("已无缝切换至备用 backup_url 恢复播放");
                 return;
@@ -647,7 +614,6 @@ impl PlaybackCoordinator {
             return;
         }
 
-        // 第 2 级容灾：主链与全部备链均失败（如暂停过久同批次 URL 403 签名过期），清空短期授权并重新换链断点续播
         let need_reauth_track = {
             let mut rt = self.runtime.lock().await;
             if !rt.reauth_attempted {
@@ -676,31 +642,17 @@ impl PlaybackCoordinator {
             return;
         }
 
-        // 第 3 级容灾：该曲目彻底不可用，计入连续失败并按播放规则跳到下一首（满 5 次熔断）
-        let fails = self.consecutive_failures.fetch_add(1, Ordering::SeqCst) + 1;
-        if fails >= 5 {
-            let msg = "连续 5 首歌曲播放失败，已触发熔断停止自动切歌";
-            log_error(msg);
-            self.emit_toast(msg).await;
-            self.set_desired_playing(false);
-            let _ = self.engine.pause().await;
-            #[cfg(windows)]
-            SmtcManager::update_playback_status(self.engine.raw_player(), false);
+        if self
+            .record_failure_or_trip("连续 5 首歌曲播放失败，已触发熔断停止自动切歌")
+            .await
+            .is_none()
+        {
             return;
         }
 
-        let fm_active = self.fm.lock().await.active;
-        if fm_active {
-            let curr_hash = self.queue.lock().await.get_current_track().map(|t| t.hash);
-            let _ = self
-                .replenish_fm_if_needed(true, curr_hash.as_deref(), resume_ms / 1000, false)
-                .await;
-        }
-
-        let next_opt = {
-            let mut q = self.queue.lock().await;
-            q.next_on_skip()
-        };
+        let next_opt = self
+            .resolve_next_track(FmAdvanceKind::Skip, None, Some(resume_ms / 1000), false)
+            .await;
         let want_play = self.desired_playing.load(Ordering::SeqCst);
         if let Some(next_t) = next_opt {
             if want_play {
@@ -714,57 +666,30 @@ impl PlaybackCoordinator {
             || self.engine.get_progress().await.is_playing;
         self.clear_external_auto_pause(should_play);
 
-        let fm_active = self.fm.lock().await.active;
-        if fm_active {
-            let (curr_idx, len, curr_track) = {
-                let q = self.queue.lock().await;
-                (q.get_current_index(), q.len(), q.get_current_track())
-            };
-            let at_tail = match curr_idx {
-                Some(i) => i + 1 >= len,
-                None => true,
-            };
-            let remain = match curr_idx {
-                Some(i) if len > i + 1 => (len - 1 - i) as u32,
-                _ => 0,
-            };
-            let pos_sec = self.engine.get_progress().await.position_ms / 1000;
-            if at_tail || remain <= 2 {
-                let _ = self
-                    .replenish_fm_if_needed(
-                        at_tail,
-                        curr_track.as_ref().map(|t| t.hash.as_str()),
-                        pos_sec,
-                        false,
-                    )
-                    .await;
-            }
-            let next_track = {
-                let mut q = self.queue.lock().await;
-                let target_idx = curr_idx.map(|i| i + 1).unwrap_or(0);
-                if target_idx < q.len() {
-                    q.set_current_index(Some(target_idx));
-                    q.get_current_track()
-                } else {
-                    q.next_manual()
-                }
-            };
-            return if let Some(track) = next_track {
-                self.load_and_play_internal(track, 0, should_play).await
-            } else {
-                self.pause().await
-            };
-        }
-
-        let next_track = {
-            let mut q = self.queue.lock().await;
-            q.next_manual()
-        };
+        let next_track = self
+            .resolve_next_track(FmAdvanceKind::Manual, None, None, false)
+            .await;
 
         if let Some(track) = next_track {
             self.load_and_play_internal(track, 0, should_play).await
         } else {
             self.pause().await
+        }
+    }
+
+    async fn advance_fm_next_track(&self, kind: FmAdvanceKind) -> Option<Track> {
+        let mut q = self.queue.lock().await;
+        // 必须在 replenish_fm_if_needed / trim_played_head 完成后读取最新 current_index
+        let target_idx = q.get_current_index().map(|i| i + 1).unwrap_or(0);
+        if target_idx < q.len() {
+            q.set_current_index(Some(target_idx));
+            q.get_current_track()
+        } else {
+            match kind {
+                FmAdvanceKind::Ended => q.next_on_ended(),
+                FmAdvanceKind::Manual => q.next_manual(),
+                FmAdvanceKind::Skip => q.next_on_skip(),
+            }
         }
     }
 

@@ -8,7 +8,6 @@
         </button>
       </div>
 
-      <!-- 已登录状态展示 -->
       <div v-if="appStore.authProfile.is_logged_in" class="logged-box">
         <img
           v-if="safeAvatar"
@@ -26,7 +25,6 @@
         <button class="fluent-btn danger-btn" @click="handleLogout">退出登录</button>
       </div>
 
-      <!-- 未登录状态：四种方式切换 -->
       <div v-else>
         <div class="tab-bar">
           <button :class="['tab-btn', { active: loginMode === 'wx' }]" @click="switchMode('wx')">
@@ -43,7 +41,6 @@
           </button>
         </div>
 
-        <!-- 1. 微信扫码登录 -->
         <div v-if="loginMode === 'wx'" class="qr-section">
           <div class="qr-frame" @click="loadWxQrCode" title="点击刷新微信二维码">
             <img v-if="wxQrImgBase64" :src="wxQrImgBase64" alt="微信登录二维码" class="qr-img" />
@@ -53,7 +50,6 @@
           <button class="fluent-btn" @click="loadWxQrCode">刷新二维码</button>
         </div>
 
-        <!-- 2. 酷狗二维码扫码登录 -->
         <div v-else-if="loginMode === 'qr'" class="qr-section">
           <div class="qr-frame" @click="loadQrCode" title="点击刷新二维码">
             <img v-if="qrImgBase64" :src="qrImgBase64" alt="登录二维码" class="qr-img" />
@@ -63,7 +59,6 @@
           <button class="fluent-btn" @click="loadQrCode">刷新二维码</button>
         </div>
 
-        <!-- 2. 手机短信验证码登录 -->
         <div v-else-if="loginMode === 'sms'" class="form-section">
           <input
             v-model="mobile"
@@ -96,7 +91,6 @@
           </button>
         </div>
 
-        <!-- 3. 账号密码登录 -->
         <div v-else class="form-section">
           <input
             v-model="username"
@@ -292,7 +286,6 @@ function startQrCheck() {
         qrStatusTip.value = '二维码已过期，请点击刷新';
       }
     } catch {
-      // 忽略单次轮询网络抖动
     }
   }, 2000);
 }

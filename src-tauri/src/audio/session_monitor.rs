@@ -6,27 +6,18 @@ use tokio::sync::{mpsc::UnboundedSender, Notify};
 
 use crate::storage::log_warn;
 
-/// 外部音频探测周期（毫秒）：仅在播放中或等待自动恢复时以低开销运行，其余时间完全休眠（0% CPU）
 const POLL_INTERVAL_MS: u64 = 250;
-/// 短提示音防抖阈值（毫秒）：外部持续出声满 2000ms（2s）才触发自动暂停，屏蔽微信/系统短提示音
 const PAUSE_HOLD_MS: u64 = 2000;
-/// 延迟自动恢复阈值（毫秒）：外部彻底安静满 1500ms（1.5s）后自动恢复播放，避免视频切条/卡顿闪烁
 const RESUME_HOLD_MS: u64 = 1500;
-/// 解除用户手动覆盖抑制的安静门槛（毫秒）
 const SUPPRESS_RELEASE_MS: u64 = 750;
-/// 有效发声电平阈值（过滤静音底噪与微弱直流偏移）
-#[cfg(windows)]
 const PEAK_THRESHOLD: f32 = 0.005;
 
 #[derive(Clone, Debug)]
 pub enum ExternalAudioEvent {
-    /// 检测到其他软件持续发声（已通过短提示音防抖）
     ExternalAudioStarted,
-    /// 其他软件已停止发声并持续安静达到恢复门槛
     ExternalAudioStopped,
 }
 
-/// 跨协程与 COM 探测线程共享的轻量控制句柄
 pub struct ExternalAudioMonitorControl {
     pub enabled: AtomicBool,
     pub should_monitor: AtomicBool,
@@ -59,8 +50,6 @@ impl ExternalAudioMonitorControl {
     }
 }
 
-/// 从 WinRT DeviceInformation.Id 提取 Core Audio IMMDevice Endpoint ID
-/// 例如 `\\?\SWD#MMDEVAPI#{0.0.0.00000000}.{guid}#{iface}` -> `{0.0.0.00000000}.{guid}`
 pub fn extract_mmdevice_endpoint_id(winrt_id: &str) -> Option<String> {
     let trimmed = winrt_id.trim();
     if trimmed.is_empty() {
@@ -83,7 +72,6 @@ pub fn extract_mmdevice_endpoint_id(winrt_id: &str) -> Option<String> {
     None
 }
 
-/// 启动按需休眠的外部音频会话监控守护任务（非活跃时 0% CPU 且不持有任何 COM 句柄）
 pub fn spawn_external_audio_monitor(
     control: Arc<ExternalAudioMonitorControl>,
     tx: UnboundedSender<ExternalAudioEvent>,
@@ -109,7 +97,6 @@ pub fn spawn_external_audio_monitor(
     });
 }
 
-#[cfg(windows)]
 fn run_blocking_probe_session(
     control: Arc<ExternalAudioMonitorControl>,
     tx: UnboundedSender<ExternalAudioEvent>,
@@ -195,18 +182,15 @@ fn run_blocking_probe_session(
                     continue;
                 };
 
-                // 1. 排除 KuYin 自身进程
                 let pid = unsafe { control2.GetProcessId() }.unwrap_or(0);
                 if pid == 0 || pid == self_pid {
                     continue;
                 }
 
-                // 2. 排除 Windows 系统提示音会话
                 if unsafe { control2.IsSystemSoundsSession() } == S_OK {
                     continue;
                 }
 
-                // 3. 仅检测处于活跃态的外部会话
                 let Ok(state) = (unsafe { control2.GetState() }) else {
                     continue;
                 };
@@ -214,7 +198,6 @@ fn run_blocking_probe_session(
                     continue;
                 }
 
-                // 4. 排除在音量合成器中被静音或音量为 0 的会话，并结合真实电平峰值判断是否真正出声
                 let mut session_vol = 1.0f32;
                 if let Ok(simple_vol) = session.cast::<ISimpleAudioVolume>() {
                     if unsafe { simple_vol.GetMute() }
@@ -259,7 +242,6 @@ fn run_blocking_probe_session(
             Some(mgr) => match has_other_active_audio(mgr, self_pid) {
                 Ok(active) => active,
                 Err(_) => {
-                    // 设备拓扑失效（如热插拔切换），下轮自动重绑最新 IMMDevice
                     session_mgr = None;
                     false
                 }
@@ -299,16 +281,6 @@ fn run_blocking_probe_session(
             }
         }
 
-        std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
-    }
-}
-
-#[cfg(not(windows))]
-fn run_blocking_probe_session(
-    control: Arc<ExternalAudioMonitorControl>,
-    _tx: UnboundedSender<ExternalAudioEvent>,
-) {
-    while control.is_active() {
         std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
     }
 }

@@ -7,7 +7,6 @@ use super::super::config::{LITE_APPID, LITE_CLIENTVER};
 use super::super::crypto::{decode_krc_lyrics, sign_params_key};
 
 impl KugouClient {
-    /// 10. 播放前用户校验 (`/v1/user_verify`)
     pub async fn ensure_user_verify_auth(&self, cancel_token: Option<CancellationToken>) -> String {
         let existing = self.get_verify_auth().await;
         if !existing.is_empty() {
@@ -40,8 +39,6 @@ impl KugouClient {
         String::new()
     }
 
-    /// 11. 查询单曲各音质独立音源 `hash`（对齐 `/v2/get_res_privilege/lite`）
-    ///     提取标准容器：level=2 -> 128K MP3、level=4 -> 320K MP3、level=5 -> FLAC（排除 OGG 容器）
     pub async fn get_privilege_hash_map(
         &self,
         hash: &str,
@@ -124,8 +121,6 @@ impl KugouClient {
         map
     }
 
-    /// 获取指定单一品质（`"128"` / `"320"` / `"flac"`）的原生硬解兼容播放直链
-    /// （彻底剔除 `need_ogg=1`，双通道互补：概念版授权 `/tracker/v5/url` + 标准 `/v5/url`）
     pub async fn get_song_urls_for_quality(
         &self,
         target_hash: &str,
@@ -151,7 +146,6 @@ impl KugouClient {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
 
-        // 通道 1：概念版单曲授权 + `/tracker/v5/url`（不传 need_ogg，确保返回标准 MP3/FLAC 且兼容概念版 VIP）
         let mut auth_opts = RequestOptions::new(
             Method::GET,
             "https://gateway.kugou.com",
@@ -273,7 +267,6 @@ impl KugouClient {
             }
         }
 
-        // 通道 2：标准 `/v5/url`（x-router: trackercdn.kugou.com，对齐上游 song_url.js）
         let mut cdn_opts =
             RequestOptions::new(Method::GET, "https://gateway.kugou.com", "/v5/url");
         cdn_opts.encrypt_key = true;
@@ -441,7 +434,6 @@ impl KugouClient {
             .unwrap_or_default()
     }
 
-    /// 12. 歌词检索与 KRC/LRC 解密转换（双阶段检索：先 hash 精准匹配，无候选时自动以 keyword + man=yes 模糊回退）
     pub async fn get_song_lyric(
         &self,
         hash: &str,
@@ -455,7 +447,7 @@ impl KugouClient {
         let kw = keyword.unwrap_or("").trim().to_string();
         let audio_id = album_audio_id.unwrap_or(0);
 
-        // 第一阶段：使用 hash + album_audio_id 精准检索（keyword 置空避免干扰 hash 索引）
+        // 使用 hash 精准检索时 keyword 必须置空，避免干扰服务端 hash 索引
         let mut candidates = if !clean_hash.is_empty() {
             self.search_lyric_candidates(&clean_hash, duration_ms, "", audio_id, "no")
                 .await
@@ -463,7 +455,6 @@ impl KugouClient {
             Vec::new()
         };
 
-        // 第二阶段：若精准 hash 未命中且有歌名关键词，使用 keyword + man=yes 二次回退检索
         if candidates.is_empty() && !kw.is_empty() {
             candidates = self
                 .search_lyric_candidates("", duration_ms, &kw, 0, "yes")
@@ -540,7 +531,6 @@ impl KugouClient {
     }
 
 
-    /// 听歌历史云端上报 (`/playhistory/v1/upload_songs`)
     pub async fn upload_play_history(&self, mxid: i64) -> Result<Value, String> {
         let (token, userid, _) = self.get_auth_pair().await;
         let uid_num = userid.parse::<u64>().unwrap_or(0);
@@ -562,7 +552,6 @@ impl KugouClient {
         self.request_json(opts).await
     }
 
-    /// 歌曲元数据与 `{size}` 缩放封面兜底查询 (`/v1/audio/audio`)
     pub async fn get_audio_metadata(&self, hash: &str) -> Result<Option<String>, String> {
         let clean_hash = hash.trim().to_lowercase();
         if clean_hash.is_empty() {

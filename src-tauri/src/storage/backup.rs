@@ -8,7 +8,7 @@ use super::logger::{log_error, log_info, log_warn};
 pub struct BackupManager;
 
 impl BackupManager {
-    fn is_db_healthy(path: &Path) -> bool {
+    fn is_db_healthy_and_checkpoint(path: &Path, checkpoint: bool) -> bool {
         if !path.exists() {
             return false;
         }
@@ -16,13 +16,16 @@ impl BackupManager {
             Ok(conn) => {
                 let check_res: Result<String, _> =
                     conn.query_row("PRAGMA integrity_check;", [], |row| row.get(0));
-                matches!(check_res, Ok(ref s) if s == "ok")
+                let healthy = matches!(check_res, Ok(ref s) if s == "ok");
+                if healthy && checkpoint {
+                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                }
+                healthy
             }
             Err(_) => false,
         }
     }
 
-    /// 双代滚动备份：将已有 `.bak` 轮转为 `.bak.1`，再写入最新 `.bak`
     fn rotate_backup(db_path: &Path) -> Result<PathBuf, String> {
         let bak_path = PathBuf::from(format!("{}.bak", db_path.display()));
         let prev_bak_path = PathBuf::from(format!("{}.bak.1", db_path.display()));
@@ -33,18 +36,16 @@ impl BackupManager {
         Ok(bak_path)
     }
 
-    /// 执行数据库自检并在健康时自动滚动生成 .bak/.bak.1 双代备份；损坏时按序从健康备份自愈恢复
     pub fn verify_and_auto_heal<P: AsRef<Path>>(db_path: P) -> Result<(), String> {
         let db_path = db_path.as_ref();
         let bak_path = PathBuf::from(format!("{}.bak", db_path.display()));
         let prev_bak_path = PathBuf::from(format!("{}.bak.1", db_path.display()));
 
         if !db_path.exists() {
-            // 首次启动数据库尚未创建，无需自检
             return Ok(());
         }
 
-        if Self::is_db_healthy(db_path) {
+        if Self::is_db_healthy_and_checkpoint(db_path, true) {
             if let Err(e) = Self::rotate_backup(db_path) {
                 log_warn(&format!("自动生成数据库滚动备份失败: {e}"));
             } else {
@@ -60,7 +61,7 @@ impl BackupManager {
             let _ = fs::remove_file(&shm_path);
 
             for (label, candidate) in [(".bak", &bak_path), (".bak.1", &prev_bak_path)] {
-                if Self::is_db_healthy(candidate) {
+                if Self::is_db_healthy_and_checkpoint(candidate, false) {
                     fs::copy(candidate, db_path)
                         .map_err(|e| format!("从 {label} 自愈恢复数据库失败: {e:?}"))?;
                     log_info(&format!("成功从 {label} 备份恢复数据库"));
@@ -79,7 +80,6 @@ impl BackupManager {
         }
     }
 
-    /// 手动立即备份当前 SQLite 数据库至 `.bak`（旧 `.bak` 自动轮转为 `.bak.1`）
     pub fn manual_backup_now<P: AsRef<Path>>(db_path: P) -> Result<String, String> {
         let db_path = db_path.as_ref();
         if !db_path.exists() {

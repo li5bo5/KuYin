@@ -33,20 +33,20 @@
           <div class="hero-actions">
             <button
               class="fluent-btn fluent-btn-primary"
-              :disabled="filteredSongs.length === 0 || playAllLoading || addQueueLoading"
-              @click="playAll"
+              :disabled="filteredSongs.length === 0 || batchAction !== null"
+              @click="runBatchQueue('play')"
             >
               <SvgIcon name="play" :size="14" />
-              {{ playAllLoading ? '加载之中' : '播放全部' }}
+              {{ batchAction === 'play' ? '加载之中' : '播放全部' }}
             </button>
 
             <button
               class="fluent-btn"
-              :disabled="filteredSongs.length === 0 || playAllLoading || addQueueLoading"
-              @click="appendAllToQueue"
+              :disabled="filteredSongs.length === 0 || batchAction !== null"
+              @click="runBatchQueue('append')"
             >
               <SvgIcon name="playlist-add" :size="14" />
-              {{ addQueueLoading ? '添加之中' : '添加队列' }}
+              {{ batchAction === 'append' ? '添加之中' : '添加队列' }}
             </button>
 
             <button
@@ -78,7 +78,6 @@
         </div>
       </div>
 
-      <!-- 每日推荐历史日期切换栏 -->
       <div
         v-if="appStore.activePlaylist.kind === 'daily' && dailyHistoryList.length > 0"
         class="blindbox-tag-bar"
@@ -102,7 +101,6 @@
         </button>
       </div>
 
-      <!-- 曲风盲盒专属标签栏 -->
       <div
         v-if="appStore.activePlaylist.kind === 'blindbox' && blindboxTags.length > 0"
         class="blindbox-tag-bar"
@@ -176,8 +174,7 @@ const detailTotal = ref(0);
 const detailHasMore = ref(false);
 const filterText = ref('');
 const detailLoading = ref(false);
-const playAllLoading = ref(false);
-const addQueueLoading = ref(false);
+const batchAction = ref<'play' | 'append' | null>(null);
 const heroCoverErr = ref(false);
 const blindboxTags = ref<BlindboxTag[]>([]);
 const activeBlindboxTagId = ref('');
@@ -573,13 +570,15 @@ async function resolveAllCurrentTracks(): Promise<Track[]> {
   return all.length > 0 ? all : filteredSongs.value;
 }
 
-async function playAll() {
+async function runBatchQueue(mode: 'play' | 'append') {
   if (!appStore.activePlaylist || filteredSongs.value.length === 0) return;
-  playAllLoading.value = true;
+  batchAction.value = mode;
+  const applyQueue = (tracks: Track[]) =>
+    mode === 'play' ? playerStore.setQueue(tracks, 0) : playerStore.appendQueue(tracks);
   try {
     const finalQueue = await resolveAllCurrentTracks();
     if (finalQueue.length > 0) {
-      await playerStore.setQueue(finalQueue, 0);
+      await applyQueue(finalQueue);
       if (
         !filterText.value.trim() &&
         finalQueue.length >= 300 &&
@@ -589,33 +588,10 @@ async function playAll() {
       }
     }
   } catch {
-    await playerStore.setQueue(filteredSongs.value, 0);
+    await applyQueue(filteredSongs.value);
     playerStore.showToast('网络异常，已加载当前页曲目');
   } finally {
-    playAllLoading.value = false;
-  }
-}
-
-async function appendAllToQueue() {
-  if (!appStore.activePlaylist || filteredSongs.value.length === 0) return;
-  addQueueLoading.value = true;
-  try {
-    const finalQueue = await resolveAllCurrentTracks();
-    if (finalQueue.length > 0) {
-      await playerStore.appendQueue(finalQueue);
-      if (
-        !filterText.value.trim() &&
-        finalQueue.length >= 300 &&
-        (detailTotal.value > 300 || isUserCloudDetail.value)
-      ) {
-        playerStore.showToast('已加载前 300 首曲目');
-      }
-    }
-  } catch {
-    await playerStore.appendQueue(filteredSongs.value);
-    playerStore.showToast('网络异常，已加载当前页曲目');
-  } finally {
-    addQueueLoading.value = false;
+    batchAction.value = null;
   }
 }
 
@@ -633,8 +609,7 @@ watch(
       activeDailyHistoryKey.value = 'today';
       loadActivePlaylistTracks();
     }
-  },
-  { deep: true }
+  }
 );
 
 onMounted(() => {

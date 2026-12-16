@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { invoke } from '@tauri-apps/api/core';
 import type { Track } from './player';
+import { formatSafeCover } from '../utils/trackMapper';
 
 export type NavTab =
   | 'discover'
@@ -25,9 +26,7 @@ export interface UserPlaylistItem {
   name: string;
   pic: string;
   count: number;
-  listCreateUserid?: number;
-  listCreateGid?: string;
-  isDefaultLike?: boolean;
+  isDefaultLike: boolean;
 }
 
 export type DetailKind =
@@ -108,7 +107,7 @@ export const useAppStore = defineStore('app', {
         const settings = await invoke<{ theme: string }>('get_app_settings');
         const pref: ThemePreference =
           settings.theme === 'dark' || settings.theme === 'system' ? settings.theme : 'light';
-        await this.applyThemePreference(pref, true);
+        await this.applyThemePreference(pref, pref === 'system');
       } catch (err) {
         await this.applyThemePreference('light', false);
         console.warn('初始化应用设置失败:', err);
@@ -175,10 +174,8 @@ export const useAppStore = defineStore('app', {
             listid: Number(item.listid),
             globalId: String(item.list_create_gid || item.global_collection_id || ''),
             name: String(item.name || '我的歌单'),
-            pic: String(item.pic || item.union_cover || item.cover || ''),
+            pic: formatSafeCover(item.pic || item.union_cover || item.cover, 240),
             count: Number(item.count || 0),
-            listCreateUserid: item.list_create_userid ? Number(item.list_create_userid) : undefined,
-            listCreateGid: item.list_create_gid ? String(item.list_create_gid) : undefined,
             isDefaultLike:
               String(item.name || '').includes('我喜欢') || Number(item.sort) === 1,
           }));

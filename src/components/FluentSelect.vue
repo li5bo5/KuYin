@@ -36,7 +36,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch, onUnmounted } from 'vue';
 import SvgIcon from './SvgIcon.vue';
 
 export interface SelectOption {
@@ -97,14 +97,22 @@ function handleKeyDown(e: KeyboardEvent) {
   }
 }
 
-onMounted(() => {
-  window.addEventListener('mousedown', handleOutsideMouseDown);
-  window.addEventListener('keydown', handleKeyDown);
+function unbindGlobalListeners() {
+  window.removeEventListener('mousedown', handleOutsideMouseDown);
+  window.removeEventListener('keydown', handleKeyDown);
+}
+
+watch(isOpen, (open) => {
+  if (open) {
+    window.addEventListener('mousedown', handleOutsideMouseDown);
+    window.addEventListener('keydown', handleKeyDown);
+  } else {
+    unbindGlobalListeners();
+  }
 });
 
 onUnmounted(() => {
-  window.removeEventListener('mousedown', handleOutsideMouseDown);
-  window.removeEventListener('keydown', handleKeyDown);
+  unbindGlobalListeners();
 });
 </script>
 
@@ -164,8 +172,6 @@ onUnmounted(() => {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
-  backdrop-filter: blur(24px);
-  -webkit-backdrop-filter: blur(24px);
   z-index: 360;
   display: flex;
   flex-direction: column;

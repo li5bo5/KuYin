@@ -1,27 +1,21 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex as StdMutex;
-use tauri::{LogicalSize, PhysicalPosition, PhysicalSize, WebviewWindow};
+use tauri::{AppHandle, LogicalSize, PhysicalPosition, PhysicalSize, WebviewWindow};
 
-use crate::storage::{log_warn, Database};
+use crate::storage::{log_info, log_warn, Database};
 
 static LAST_NORMAL_BOUNDS: StdMutex<Option<SavedWindowBounds>> = StdMutex::new(None);
 
-#[cfg(windows)]
 use windows::core::PCWSTR;
-#[cfg(windows)]
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
-#[cfg(windows)]
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE,
 };
-#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONULL,
 };
-#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
     LR_DEFAULTCOLOR, LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
@@ -37,7 +31,6 @@ pub struct SavedWindowBounds {
     pub is_maximized: bool,
 }
 
-#[cfg(windows)]
 mod wv2_suspend {
     use core::ffi::c_void;
     use windows::core::GUID;
@@ -129,81 +122,85 @@ mod wv2_suspend {
 pub struct WindowManager;
 
 impl WindowManager {
-    /// 应用 Win11 原生深浅色沉浸式边框、无锯齿窗口圆角阴影与内嵌高清窗口图标
+    pub fn setup_main_window(window: &WebviewWindow, app: &AppHandle, db: &Database) {
+        let is_dark = crate::resolve_is_dark(db);
+        Self::restore_window_bounds(window, db);
+        Self::apply_win11_window_style(window, is_dark);
+        crate::schedule_window_reveal_fallback(app);
+    }
+
+    pub fn destroy_to_tray(window: &WebviewWindow, db: &Database) {
+        Self::save_window_bounds(window, db);
+        crate::reset_window_minimized_flag();
+        log_info("触发第 2 级托盘休眠：执行 window.destroy() 彻底销毁 WebView2 进程组");
+        let _ = window.destroy();
+    }
+
     pub fn apply_win11_window_style(window: &WebviewWindow, is_dark: bool) {
-        #[cfg(windows)]
-        {
-            if let Ok(hwnd) = window.hwnd() {
-                unsafe {
-                    let raw_hwnd = HWND(hwnd.0 as _);
-                    let dark_mode: u32 = u32::from(is_dark);
-                    let _ = DwmSetWindowAttribute(
-                        raw_hwnd,
-                        DWMWA_USE_IMMERSIVE_DARK_MODE,
-                        &dark_mode as *const _ as _,
-                        std::mem::size_of::<u32>() as u32,
-                    );
+        if let Ok(hwnd) = window.hwnd() {
+            unsafe {
+                let raw_hwnd = HWND(hwnd.0 as _);
+                let dark_mode: u32 = u32::from(is_dark);
+                let _ = DwmSetWindowAttribute(
+                    raw_hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    &dark_mode as *const _ as _,
+                    std::mem::size_of::<u32>() as u32,
+                );
 
-                    // 启用 Win11 DWM 原生无锯齿窗口圆角与阴影（Fluent 实色窗口，无需 DWM 云母合成开销）
-                    let corner_pref = DWMWCP_ROUND;
-                    let _ = DwmSetWindowAttribute(
-                        raw_hwnd,
-                        DWMWA_WINDOW_CORNER_PREFERENCE,
-                        &corner_pref as *const _ as _,
-                        std::mem::size_of_val(&corner_pref) as u32,
-                    );
+                let corner_pref = DWMWCP_ROUND;
+                let _ = DwmSetWindowAttribute(
+                    raw_hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &corner_pref as *const _ as _,
+                    std::mem::size_of_val(&corner_pref) as u32,
+                );
 
-                    // 直接从可执行文件内嵌资源 (ID 32512) 加载原生大小图标并绑定至窗口 HWND，
-                    // 绕过 tao RgbaIcon::into_windows_icon 中 CreateIcon 1bpp AND 掩码失真导致的任务管理器子进程图标花屏问题
-                    if let Ok(hmodule) = GetModuleHandleW(None) {
-                        let hinstance = HINSTANCE(hmodule.0);
-                        let res_id = PCWSTR(32512usize as *const u16);
-                        let cx_sm = GetSystemMetrics(SM_CXSMICON);
-                        let cy_sm = GetSystemMetrics(SM_CYSMICON);
-                        if let Ok(hicon_sm) = LoadImageW(
-                            hinstance,
-                            res_id,
-                            IMAGE_ICON,
-                            cx_sm,
-                            cy_sm,
-                            LR_DEFAULTCOLOR | LR_SHARED,
-                        ) {
-                            let _ = SendMessageW(
-                                raw_hwnd,
-                                WM_SETICON,
-                                WPARAM(ICON_SMALL as usize),
-                                LPARAM(hicon_sm.0 as isize),
-                            );
-                        }
+                // 直接从可执行文件内嵌资源 (ID 32512) 加载原生大小图标并绑定至窗口 HWND，
+                // 绕过 tao RgbaIcon::into_windows_icon 中 CreateIcon 1bpp AND 掩码失真导致的任务管理器子进程图标花屏问题
+                if let Ok(hmodule) = GetModuleHandleW(None) {
+                    let hinstance = HINSTANCE(hmodule.0);
+                    let res_id = PCWSTR(32512usize as *const u16);
+                    let cx_sm = GetSystemMetrics(SM_CXSMICON);
+                    let cy_sm = GetSystemMetrics(SM_CYSMICON);
+                    if let Ok(hicon_sm) = LoadImageW(
+                        hinstance,
+                        res_id,
+                        IMAGE_ICON,
+                        cx_sm,
+                        cy_sm,
+                        LR_DEFAULTCOLOR | LR_SHARED,
+                    ) {
+                        let _ = SendMessageW(
+                            raw_hwnd,
+                            WM_SETICON,
+                            WPARAM(ICON_SMALL as usize),
+                            LPARAM(hicon_sm.0 as isize),
+                        );
+                    }
 
-                        let cx_big = GetSystemMetrics(SM_CXICON);
-                        let cy_big = GetSystemMetrics(SM_CYICON);
-                        if let Ok(hicon_big) = LoadImageW(
-                            hinstance,
-                            res_id,
-                            IMAGE_ICON,
-                            cx_big,
-                            cy_big,
-                            LR_DEFAULTCOLOR | LR_SHARED,
-                        ) {
-                            let _ = SendMessageW(
-                                raw_hwnd,
-                                WM_SETICON,
-                                WPARAM(ICON_BIG as usize),
-                                LPARAM(hicon_big.0 as isize),
-                            );
-                        }
+                    let cx_big = GetSystemMetrics(SM_CXICON);
+                    let cy_big = GetSystemMetrics(SM_CYICON);
+                    if let Ok(hicon_big) = LoadImageW(
+                        hinstance,
+                        res_id,
+                        IMAGE_ICON,
+                        cx_big,
+                        cy_big,
+                        LR_DEFAULTCOLOR | LR_SHARED,
+                    ) {
+                        let _ = SendMessageW(
+                            raw_hwnd,
+                            WM_SETICON,
+                            WPARAM(ICON_BIG as usize),
+                            LPARAM(hicon_big.0 as isize),
+                        );
                     }
                 }
             }
         }
-        #[cfg(not(windows))]
-        {
-            let _ = (window, is_dark);
-        }
     }
 
-    /// 窗口处于标准态时实时在内存中缓存最新坐标（零写盘，用于最小化后直接关闭到托盘时兜底保存）
     pub fn cache_live_window_bounds(window: &WebviewWindow) {
         if window.is_minimized().unwrap_or(false) || window.is_maximized().unwrap_or(false) {
             return;
@@ -229,7 +226,6 @@ impl WindowManager {
         }
     }
 
-    /// 保存当前标准窗口坐标与尺寸至 SQLite（最小化状态自动回退最近一次有效坐标，保留最大化标记）
     pub fn save_window_bounds(window: &WebviewWindow, db: &Database) {
         if window.is_minimized().unwrap_or(false) {
             if let Ok(guard) = LAST_NORMAL_BOUNDS.lock() {
@@ -290,7 +286,6 @@ impl WindowManager {
         }
     }
 
-    /// 恢复窗口坐标并校验多显示器与高 DPI 边界（架构红线四.2：拔出副屏越界时按逻辑尺寸居中主屏）
     pub fn restore_window_bounds(window: &WebviewWindow, db: &Database) {
         let Some(raw_json) = db.get_setting("window_bounds") else {
             return;
@@ -323,75 +318,51 @@ impl WindowManager {
         }
     }
 
-    /// 第 1 级休眠：隐藏渲染可见性并调用 WebView2 原生 `TrySuspend()` 挂起内存页（支持任务栏 0ms 秒开）
     pub fn suspend_webview(window: &WebviewWindow) {
-        #[cfg(windows)]
-        {
-            let _ = window.with_webview(|wv| unsafe {
-                let controller = wv.controller();
-                let _ = controller.SetIsVisible(false);
-                if let Ok(core) = controller.CoreWebView2() {
-                    let raw_ptr: *mut core::ffi::c_void = core::mem::transmute_copy(&core);
-                    wv2_suspend::try_suspend_or_resume(raw_ptr, true);
-                }
-            });
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = window;
-        }
+        let _ = window.with_webview(|wv| unsafe {
+            let controller = wv.controller();
+            let _ = controller.SetIsVisible(false);
+            if let Ok(core) = controller.CoreWebView2() {
+                let raw_ptr: *mut core::ffi::c_void = core::mem::transmute_copy(&core);
+                wv2_suspend::try_suspend_or_resume(raw_ptr, true);
+            }
+        });
     }
 
-    /// 从第 1 级休眠瞬时唤醒 WebView2 渲染页
     pub fn resume_webview(window: &WebviewWindow) {
-        #[cfg(windows)]
-        {
-            let _ = window.with_webview(|wv| unsafe {
-                let controller = wv.controller();
-                if let Ok(core) = controller.CoreWebView2() {
-                    let raw_ptr: *mut core::ffi::c_void = core::mem::transmute_copy(&core);
-                    wv2_suspend::try_suspend_or_resume(raw_ptr, false);
-                }
-                let _ = controller.SetIsVisible(true);
-            });
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = window;
-        }
+        let _ = window.with_webview(|wv| unsafe {
+            let controller = wv.controller();
+            if let Ok(core) = controller.CoreWebView2() {
+                let raw_ptr: *mut core::ffi::c_void = core::mem::transmute_copy(&core);
+                wv2_suspend::try_suspend_or_resume(raw_ptr, false);
+            }
+            let _ = controller.SetIsVisible(true);
+        });
     }
 
     fn is_bounds_on_valid_workarea(bounds: &SavedWindowBounds) -> bool {
-        #[cfg(windows)]
-        {
-            // 取标题栏中点校验是否落在有效显示器的工作区 rcWork 内
-            let anchor = POINT {
-                x: bounds.x + (bounds.width as i32) / 2,
-                y: bounds.y + 24,
-            };
-            unsafe {
-                let hmon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONULL);
-                if hmon.0.is_null() {
-                    return false;
-                }
-                let mut mi = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                    return false;
-                }
-                let work = mi.rcWork;
-                anchor.x >= work.left
-                    && anchor.x <= work.right
-                    && anchor.y >= work.top
-                    && anchor.y <= work.bottom
+        // 取标题栏中点校验是否落在有效显示器的工作区 rcWork 内
+        let anchor = POINT {
+            x: bounds.x + (bounds.width as i32) / 2,
+            y: bounds.y + 24,
+        };
+        unsafe {
+            let hmon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONULL);
+            if hmon.0.is_null() {
+                return false;
             }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = bounds;
-            true
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                return false;
+            }
+            let work = mi.rcWork;
+            anchor.x >= work.left
+                && anchor.x <= work.right
+                && anchor.y >= work.top
+                && anchor.y <= work.bottom
         }
     }
 }

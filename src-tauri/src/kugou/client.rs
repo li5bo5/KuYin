@@ -71,20 +71,24 @@ impl<'a> RequestOptions<'a> {
     }
 }
 
+struct AuthCredentials {
+    token: String,
+    userid: String,
+    t1: String,
+}
+
 pub struct KugouClient {
     client: Client,
-    cache: Arc<Mutex<LruCache<String, Value>>>,
+    cache: Mutex<LruCache<String, Value>>,
     guid: String,
     mid: String,
     mac: String,
-    dfid: Arc<Mutex<String>>,
-    token: Arc<Mutex<String>>,
-    userid: Arc<Mutex<String>>,
-    t1: Arc<Mutex<String>>,
-    verify_auth: Arc<Mutex<String>>,
-    search_cancel: Arc<Mutex<Option<CancellationToken>>>,
-    suggest_cancel: Arc<Mutex<Option<CancellationToken>>>,
-    wx_ticket_cache: Arc<Mutex<Option<(String, Instant)>>>,
+    dfid: Mutex<String>,
+    auth: Mutex<AuthCredentials>,
+    verify_auth: Mutex<String>,
+    search_cancel: Mutex<Option<CancellationToken>>,
+    suggest_cancel: Mutex<Option<CancellationToken>>,
+    wx_ticket_cache: Mutex<Option<(String, Instant)>>,
     gateway_callback: OnceLock<GatewayEventCallback>,
 }
 
@@ -100,9 +104,8 @@ impl KugouClient {
             .build()
             .unwrap_or_else(|_| Client::new());
 
-        // 架构红线（六.2）：接口响应内存缓存严格限定上限 50 条
         let cache_cap = NonZeroUsize::new(50).expect("LRU 容量非零");
-        let cache = Arc::new(Mutex::new(LruCache::new(cache_cap)));
+        let cache = Mutex::new(LruCache::new(cache_cap));
 
         Self {
             client,
@@ -110,14 +113,16 @@ impl KugouClient {
             guid,
             mid,
             mac,
-            dfid: Arc::new(Mutex::new(dfid)),
-            token: Arc::new(Mutex::new(String::new())),
-            userid: Arc::new(Mutex::new("0".to_string())),
-            t1: Arc::new(Mutex::new(String::new())),
-            verify_auth: Arc::new(Mutex::new(String::new())),
-            search_cancel: Arc::new(Mutex::new(None)),
-            suggest_cancel: Arc::new(Mutex::new(None)),
-            wx_ticket_cache: Arc::new(Mutex::new(None)),
+            dfid: Mutex::new(dfid),
+            auth: Mutex::new(AuthCredentials {
+                token: String::new(),
+                userid: "0".to_string(),
+                t1: String::new(),
+            }),
+            verify_auth: Mutex::new(String::new()),
+            search_cancel: Mutex::new(None),
+            suggest_cancel: Mutex::new(None),
+            wx_ticket_cache: Mutex::new(None),
             gateway_callback: OnceLock::new(),
         }
     }
@@ -164,30 +169,38 @@ impl KugouClient {
 
     pub async fn update_auth(&self, token: &str, userid: &str, t1: Option<&str>) {
         {
-            let mut t = self.token.lock().await;
-            *t = token.to_string();
-        }
-        {
-            let mut u = self.userid.lock().await;
-            *u = if userid.is_empty() {
+            let mut auth = self.auth.lock().await;
+            auth.token = token.to_string();
+            auth.userid = if userid.is_empty() {
                 "0".to_string()
             } else {
                 userid.to_string()
             };
+            if let Some(t1_val) = t1 {
+                auth.t1 = t1_val.to_string();
+            }
         }
-        if let Some(t1_val) = t1 {
-            let mut guard = self.t1.lock().await;
-            *guard = t1_val.to_string();
+        self.verify_auth.lock().await.clear();
+        self.cache.lock().await.clear();
+    }
+
+    async fn clear_auth_if_logged_in(&self) -> bool {
+        let had_token = {
+            let mut auth = self.auth.lock().await;
+            if auth.token.is_empty() {
+                false
+            } else {
+                auth.token.clear();
+                auth.userid = "0".to_string();
+                auth.t1.clear();
+                true
+            }
+        };
+        if had_token {
+            self.verify_auth.lock().await.clear();
+            self.cache.lock().await.clear();
         }
-        // 登录态变更后清空短期 verify_auth 与缓存
-        {
-            let mut va = self.verify_auth.lock().await;
-            va.clear();
-        }
-        {
-            let mut cache = self.cache.lock().await;
-            cache.clear();
-        }
+        had_token
     }
 
     pub async fn clear_cache(&self) {
@@ -195,7 +208,6 @@ impl KugouClient {
         cache.clear();
     }
 
-    /// 拉取歌曲 100px 封面并利用系统内置 WinRT BitmapDecoder 解码为指定尺寸 BGRA 像素数组（供托盘菜单 0ms 绘制）
     pub async fn fetch_cover_bgra_thumb(&self, raw_cover_url: &str, size_px: u32) -> Option<Vec<u8>> {
         let clean = raw_cover_url
             .trim()
@@ -210,67 +222,57 @@ impl KugouClient {
             return None;
         }
 
-        #[cfg(windows)]
-        {
-            tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
-                use windows::Graphics::Imaging::{
-                    BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat,
-                    BitmapTransform, ColorManagementMode, ExifOrientationMode,
-                };
-                use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
+        tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
+            use windows::Graphics::Imaging::{
+                BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat,
+                BitmapTransform, ColorManagementMode, ExifOrientationMode,
+            };
+            use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 
-                let stream = InMemoryRandomAccessStream::new().ok()?;
-                let writer = DataWriter::CreateDataWriter(&stream).ok()?;
-                writer.WriteBytes(&bytes).ok()?;
-                writer.StoreAsync().ok()?.get().ok()?;
-                writer.FlushAsync().ok()?.get().ok()?;
-                let _ = writer.DetachStream();
-                stream.Seek(0).ok()?;
+            let stream = InMemoryRandomAccessStream::new().ok()?;
+            let writer = DataWriter::CreateDataWriter(&stream).ok()?;
+            writer.WriteBytes(&bytes).ok()?;
+            writer.StoreAsync().ok()?.get().ok()?;
+            writer.FlushAsync().ok()?.get().ok()?;
+            let _ = writer.DetachStream();
+            stream.Seek(0).ok()?;
 
-                let decoder = BitmapDecoder::CreateAsync(&stream).ok()?.get().ok()?;
-                let transform = BitmapTransform::new().ok()?;
-                transform.SetScaledWidth(size_px).ok()?;
-                transform.SetScaledHeight(size_px).ok()?;
-                transform
-                    .SetInterpolationMode(BitmapInterpolationMode::Linear)
-                    .ok()?;
+            let decoder = BitmapDecoder::CreateAsync(&stream).ok()?.get().ok()?;
+            let transform = BitmapTransform::new().ok()?;
+            transform.SetScaledWidth(size_px).ok()?;
+            transform.SetScaledHeight(size_px).ok()?;
+            transform
+                .SetInterpolationMode(BitmapInterpolationMode::Linear)
+                .ok()?;
 
-                let pixel_provider = decoder
-                    .GetPixelDataTransformedAsync(
-                        BitmapPixelFormat::Bgra8,
-                        BitmapAlphaMode::Ignore,
-                        &transform,
-                        ExifOrientationMode::IgnoreExifOrientation,
-                        ColorManagementMode::DoNotColorManage,
-                    )
-                    .ok()?
-                    .get()
-                    .ok()?;
+            let pixel_provider = decoder
+                .GetPixelDataTransformedAsync(
+                    BitmapPixelFormat::Bgra8,
+                    BitmapAlphaMode::Ignore,
+                    &transform,
+                    ExifOrientationMode::IgnoreExifOrientation,
+                    ColorManagementMode::DoNotColorManage,
+                )
+                .ok()?
+                .get()
+                .ok()?;
 
-                let raw = pixel_provider.DetachPixelData().ok()?;
-                let vec: Vec<u8> = raw.to_vec();
-                if vec.len() == (size_px as usize) * (size_px as usize) * 4 {
-                    Some(vec)
-                } else {
-                    None
-                }
-            })
-            .await
-            .ok()
-            .flatten()
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = size_px;
-            None
-        }
+            let raw = pixel_provider.DetachPixelData().ok()?;
+            let vec: Vec<u8> = raw.to_vec();
+            if vec.len() == (size_px as usize) * (size_px as usize) * 4 {
+                Some(vec)
+            } else {
+                None
+            }
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     pub async fn get_auth_pair(&self) -> (String, String, String) {
-        let token = self.token.lock().await.clone();
-        let userid = self.userid.lock().await.clone();
-        let t1 = self.t1.lock().await.clone();
-        (token, userid, t1)
+        let auth = self.auth.lock().await;
+        (auth.token.clone(), auth.userid.clone(), auth.t1.clone())
     }
 
     pub async fn get_dfid(&self) -> String {
@@ -296,7 +298,6 @@ impl KugouClient {
         *va = auth.to_string();
     }
 
-    /// 每次发起新搜索时自动取消上一次未完成的搜索请求（架构红线六.2）
     pub async fn next_search_token(&self) -> CancellationToken {
         let mut guard = self.search_cancel.lock().await;
         if let Some(prev) = guard.take() {
@@ -307,7 +308,6 @@ impl KugouClient {
         token
     }
 
-    /// 每次发起新搜索联想时自动取消上一次未完成的联想请求
     pub async fn next_suggest_token(&self) -> CancellationToken {
         let mut guard = self.suggest_cancel.lock().await;
         if let Some(prev) = guard.take() {
@@ -332,13 +332,12 @@ impl KugouClient {
             .unwrap_or(0)
     }
 
-    /// 发送请求并返回原始字节（含签名、并发取消与最多 2 次指数退避重试）
     pub async fn request_bytes(&self, opts: RequestOptions<'_>) -> Result<Vec<u8>, String> {
         let dfid = self.get_dfid().await;
         let (token, userid, _) = self.get_auth_pair().await;
         let clienttime = Self::unix_secs().to_string();
 
-        let mut params = opts.params.clone();
+        let mut params = opts.params;
         if !opts.clear_default_params {
             params
                 .entry("dfid".to_string())
@@ -411,7 +410,7 @@ impl KugouClient {
             self.mid, self.mid
         );
 
-        let max_attempts = 3usize; // 初次请求 + 最多 2 次指数退避重试
+        let max_attempts = 3usize;
         let mut last_err = String::new();
 
         for attempt in 0..max_attempts {
@@ -522,7 +521,6 @@ impl KugouClient {
         Err(last_err)
     }
 
-    /// 发送请求并解析为 JSON（可选 50 条有界 LRU 缓存，支持稳定业务键与单键强制刷新）
     pub async fn request_json(&self, opts: RequestOptions<'_>) -> Result<Value, String> {
         let use_cache = opts.use_cache;
         let bypass_cache_read = opts.bypass_cache_read;
@@ -550,22 +548,18 @@ impl KugouClient {
 
         let raw_bytes = self.request_bytes(opts).await?;
         let text = String::from_utf8_lossy(&raw_bytes);
-        // 兼容部分旧接口可能带有的前后空白或 BOM
         let trimmed = text.trim().trim_start_matches('\u{feff}');
         let json_val: Value = serde_json::from_str(trimmed)
             .map_err(|e| format!("响应 JSON 解析失败: {e:?}"))?;
 
-        // 统一拦截登录过期错误码与风控拦截码
         let err_code = json_val
             .get("error_code")
             .or_else(|| json_val.get("errcode"))
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         if matches!(err_code, 20018 | 30001 | 10018) {
-            let has_token = !self.token.lock().await.is_empty();
-            if has_token {
+            if self.clear_auth_if_logged_in().await {
                 log_warn(&format!("检测到酷狗登录令牌已过期 (err_code={err_code})，已清理本地登录态"));
-                self.update_auth("", "0", Some("")).await;
                 if let Some(cb) = self.gateway_callback.get() {
                     cb(GatewayEvent::AuthExpired(
                         "酷狗账号登录状态已过期，请重新登录".to_string(),

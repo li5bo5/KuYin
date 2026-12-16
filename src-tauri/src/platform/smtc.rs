@@ -2,32 +2,24 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::storage::{log_info, log_warn};
 
-#[cfg(windows)]
 use windows::core::{HSTRING, Interface, PCWSTR};
-#[cfg(windows)]
 use windows::Foundation::{TypedEventHandler, Uri};
-#[cfg(windows)]
 use windows::Media::Playback::MediaPlayer;
-#[cfg(windows)]
 use windows::Media::{
     MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
     SystemMediaTransportControlsButton, SystemMediaTransportControlsButtonPressedEventArgs,
 };
-#[cfg(windows)]
 use windows::Storage::Streams::RandomAccessStreamReference;
-#[cfg(windows)]
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
-#[cfg(windows)]
 use windows::Win32::UI::Shell::{
     IShellLinkW, SetCurrentProcessExplicitAppUserModelID, ShellLink,
 };
 
 pub const APP_USER_MODEL_ID: &str = "com.kuyin.music";
 
-#[cfg(windows)]
 mod prop_store {
     use core::ffi::c_void;
     use windows::core::GUID;
@@ -104,10 +96,7 @@ pub enum SmtcAction {
 pub struct SmtcManager;
 
 impl SmtcManager {
-    /// 在进程启动首行（初始化 MediaPlayer 之前）锁定进程级 AppUserModelID，
-    /// 并静默确保开始菜单存在绑定了相同 AUMID 的 `.lnk` 快捷方式，解决便携版 Win+A 显示“未知应用”问题
     pub fn ensure_app_identity() {
-        #[cfg(windows)]
         unsafe {
             let aumid_h = HSTRING::from(APP_USER_MODEL_ID);
             let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(aumid_h.as_ptr()));
@@ -165,8 +154,6 @@ impl SmtcManager {
         }
     }
 
-    /// 启用原生 Windows SMTC 并双向绑定硬件媒体键/蓝牙耳机控制事件
-    #[cfg(windows)]
     pub fn setup_smtc(
         player: &MediaPlayer,
         tx: UnboundedSender<SmtcAction>,
@@ -218,8 +205,6 @@ impl SmtcManager {
         Ok(())
     }
 
-    /// 同步 SMTC 播放/暂停状态
-    #[cfg(windows)]
     pub fn update_playback_status(player: &MediaPlayer, is_playing: bool) {
         if let Ok(smtc) = player.SystemMediaTransportControls() {
             let status = if is_playing {
@@ -231,8 +216,12 @@ impl SmtcManager {
         }
     }
 
-    /// 更新 SMTC 媒体卡片展示元数据（歌名、歌手、240px 缩略图封面）
-    #[cfg(windows)]
+    pub fn set_stopped(player: &MediaPlayer) {
+        if let Ok(smtc) = player.SystemMediaTransportControls() {
+            let _ = smtc.SetPlaybackStatus(MediaPlaybackStatus::Stopped);
+        }
+    }
+
     pub fn update_metadata(
         player: &MediaPlayer,
         title: &str,

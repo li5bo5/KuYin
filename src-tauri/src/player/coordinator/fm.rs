@@ -85,7 +85,6 @@ fn parse_fm_class_id(style_id: &str) -> Option<(String, u32)> {
 
 
 impl PlaybackCoordinator {
-    /// 获取完整 FM 风格配置（固定 3 项 + 动态第 4 槽 + 更多菜单中的常用场景与服务端动态电台 + 预览曲目）
     pub async fn get_fm_config(&self, include_preview: bool) -> FmConfigPayload {
         let fixed = fixed_fm_styles();
         let mut more = preset_scene_fm_styles();
@@ -184,7 +183,6 @@ impl PlaybackCoordinator {
         }
     }
 
-    /// 切换 FM 风格（若来自“更多”菜单且非前 3 固定项，自动更新第 4 槽并持久化至 SQLite）
     pub async fn select_fm_style(
         &self,
         style_id: String,
@@ -233,7 +231,6 @@ impl PlaybackCoordinator {
         Ok(self.get_fm_config(!auto_play).await)
     }
 
-    /// 开始或暂停/恢复当前所选风格的 FM 漫游
     pub async fn start_or_toggle_fm(&self) -> Result<(), String> {
         let is_fm_active = self.fm.lock().await.active;
         if is_fm_active {
@@ -247,7 +244,6 @@ impl PlaybackCoordinator {
         self.start_fm_with_current_style().await
     }
 
-    /// 启动当前风格的 FM 漫游（拉取首批曲目并替换播放队列，后台全程托管续拉）
     async fn start_fm_with_current_style(&self) -> Result<(), String> {
         let (style_id, style_name) = {
             let fm = self.fm.lock().await;
@@ -283,14 +279,10 @@ impl PlaybackCoordinator {
         }
         self.queue_dirty.store(true, Ordering::SeqCst);
 
-        self.consecutive_failures.store(0, Ordering::SeqCst);
-        self.paused_by_zero_volume.store(false, Ordering::SeqCst);
-        self.clear_external_auto_pause(true);
-        self.set_desired_playing(true);
+        self.prepare_fresh_playback();
         self.load_and_play_internal(first, 0, true).await
     }
 
-    /// FM 不喜欢当前曲目：若是私人 FM 则上报 garbage 反馈，随后切换至下一首（自动续拉）
     pub async fn fm_dislike_next(&self) -> Result<(), String> {
         let (fm_active, style_id) = {
             let fm = self.fm.lock().await;
@@ -323,7 +315,6 @@ impl PlaybackCoordinator {
         self.next().await
     }
 
-    /// FM 队尾自动续拉：去重追加新批次，确保最小化或关闭窗口销毁 WebView2 后依然无限续播
     pub(super) async fn replenish_fm_if_needed(
         &self,
         force: bool,
@@ -340,7 +331,6 @@ impl PlaybackCoordinator {
                 if !force {
                     return 0;
                 }
-                // 若正在预拉且强制等待队尾，短暂让出等待
                 drop(fm);
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 let mut fm2 = self.fm.lock().await;
@@ -356,7 +346,6 @@ impl PlaybackCoordinator {
         };
 
         let mut added_count = 0usize;
-        // 私人 FM 最多尝试 2 次以过滤重复曲目，分类电台按 offset 推进
         for attempt in 0..2 {
             let req_offset = if parse_fm_class_id(&style_id).is_some() {
                 if attempt == 0 { cur_offset } else { -1 }
@@ -384,7 +373,6 @@ impl PlaybackCoordinator {
                             fresh.push(t.clone());
                         }
                     }
-                    // 若全部与近期已播重合，则至少保底取未与当前曲相同的曲目，避免停播
                     if fresh.is_empty() && attempt == 1 {
                         for t in raw_batch {
                             if last_hash
@@ -409,7 +397,6 @@ impl PlaybackCoordinator {
                     let (added, trimmed) = {
                         let mut q = self.queue.lock().await;
                         let a = q.append_tracks(fresh);
-                        // 架构红线（低内存）：FM 无限续播时超过 150 首自动裁剪最旧已播曲目，保留最近 50 首历史
                         let t = q.trim_played_head(150, 50);
                         (a, t)
                     };

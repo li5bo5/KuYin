@@ -7,7 +7,6 @@ use super::super::crypto::{
 };
 
 impl KugouClient {
-    /// 19. 公共歌单详情与曲目分页 (`/v3/get_list_info` + `/pubsongs/v2/get_other_list_file_nofilt`)
     pub async fn get_playlist_detail(
         &self,
         global_collection_id: &str,
@@ -72,7 +71,6 @@ impl KugouClient {
         }))
     }
 
-    /// 20. 用户自建/收藏云歌单与红心增删、歌手/专辑歌曲
     pub async fn get_user_playlists(&self, page: u32, pagesize: u32) -> Result<Value, String> {
         let (token, userid, _) = self.get_auth_pair().await;
         let uid_num = userid.parse::<u64>().unwrap_or(0);
@@ -270,7 +268,6 @@ impl KugouClient {
     }
 
 
-    /// 新建个人云歌单 (`list_type=0`) 或收藏外部歌单 (`list_type=1`) (`/cloudlist.service/v5/add_list`)
     pub async fn create_or_collect_playlist(
         &self,
         name: &str,
@@ -317,7 +314,6 @@ impl KugouClient {
         Self::ensure_kugou_ok(res, if list_type == 0 { "创建歌单" } else { "收藏歌单" })
     }
 
-    /// 删除自建歌单或取消收藏歌单 (`/v2/delete_list`，严格解析 AES 密文并校验业务成功码，严禁伪造成功)
     pub async fn delete_playlist(&self, listid: i64) -> Result<Value, String> {
         use base64::prelude::*;
         let (token, userid, _) = self.get_auth_pair().await;

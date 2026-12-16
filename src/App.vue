@@ -1,6 +1,5 @@
 <template>
   <div class="app-layout" :data-theme="appStore.resolvedTheme">
-    <!-- 顶部全局轻提示胶囊 -->
     <div v-if="playerStore.toastMessage" class="fluent-toast">
       {{ playerStore.toastMessage }}
     </div>

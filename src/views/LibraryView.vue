@@ -136,41 +136,22 @@
 import { ref, reactive, computed, watch, onMounted } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import SvgIcon from '../components/SvgIcon.vue';
-import { useAppStore } from '../stores/app';
+import { useAppStore, type UserPlaylistItem } from '../stores/app';
 import { usePlayerStore } from '../stores/player';
-import { formatSafeCover } from '../utils/trackMapper';
-
-interface UserPlaylistCard {
-  listid: number;
-  globalId: string;
-  name: string;
-  count: number;
-  pic: string;
-  isDefaultLike: boolean;
-}
 
 const PAGE_SIZE = 20;
 
 const appStore = useAppStore();
 const playerStore = usePlayerStore();
 
-const userPlaylists = computed<UserPlaylistCard[]>(() =>
-  appStore.userPlaylists.map((item) => ({
-    listid: item.listid,
-    globalId: item.globalId || item.listCreateGid || '',
-    name: item.name,
-    count: item.count,
-    pic: formatSafeCover(item.pic, 240),
-    isDefaultLike: !!item.isDefaultLike,
-  }))
-);
+const userPlaylists = computed(() => appStore.userPlaylists);
 const plPage = ref(1);
 const brokenPlCovers = reactive<Record<number, boolean>>({});
 const listLoading = computed(() => appStore.userPlaylistsLoading);
 
 const showCreateBox = ref(false);
 const newPlaylistName = ref('');
-const pendingDeletePl = ref<UserPlaylistCard | null>(null);
+const pendingDeletePl = ref<UserPlaylistItem | null>(null);
 const deletingPl = ref(false);
 
 const plTotalPages = computed(() =>
@@ -209,7 +190,7 @@ async function handleCreatePlaylist() {
   }
 }
 
-function requestDeletePlaylist(pl: UserPlaylistCard) {
+function requestDeletePlaylist(pl: UserPlaylistItem) {
   pendingDeletePl.value = pl;
 }
 
@@ -229,7 +210,7 @@ async function confirmDeletePlaylist() {
   }
 }
 
-function openUserPlaylist(pl: UserPlaylistCard) {
+function openUserPlaylist(pl: UserPlaylistItem) {
   appStore.openPlaylistDetail({
     id: pl.globalId,
     name: pl.name,

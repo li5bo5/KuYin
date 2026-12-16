@@ -16,11 +16,13 @@ pub(super) fn extract_tracks_from_kugou_value(res: &Value) -> Vec<Track> {
     let data = res.get("data").unwrap_or(res);
 
     if let Some(arr) = data.as_array() {
-        // 兼容 /v1/app_song_list_offset: data: [{ fmid, songs: [...] }]
         for elem in arr {
             if let Some(songs) = elem.get("songs").and_then(|v| v.as_array()) {
                 raw_items.extend(songs.iter());
-            } else if elem.get("hash").is_some() || elem.get("FileHash").is_some() {
+            } else if elem.get("hash").is_some()
+                || elem.get("FileHash").is_some()
+                || elem.get("audio_info").is_some()
+            {
                 raw_items.push(elem);
             }
         }
@@ -43,6 +45,7 @@ pub(super) fn extract_tracks_from_kugou_value(res: &Value) -> Vec<Track> {
             .or_else(|| item.get("320hash"))
             .or_else(|| item.get("hash_320"))
             .or_else(|| item.get("hashflac"))
+            .or_else(|| item.get("audio_info").and_then(|a| a.get("hash")))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim()

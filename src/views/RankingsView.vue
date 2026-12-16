@@ -16,19 +16,19 @@
         </button>
         <button
           class="fluent-btn fluent-btn-primary"
-          :disabled="!currentRankId || playAllLoading || addQueueLoading"
-          @click="playWholeRank"
+          :disabled="!currentRankId || batchAction !== null"
+          @click="runRankBatchQueue('play')"
         >
           <SvgIcon name="play" :size="14" />
-          {{ playAllLoading ? '加载之中' : '播放全部' }}
+          {{ batchAction === 'play' ? '加载之中' : '播放全部' }}
         </button>
         <button
           class="fluent-btn"
-          :disabled="!currentRankId || playAllLoading || addQueueLoading"
-          @click="appendWholeRank"
+          :disabled="!currentRankId || batchAction !== null"
+          @click="runRankBatchQueue('append')"
         >
           <SvgIcon name="playlist-add" :size="14" />
-          {{ addQueueLoading ? '添加之中' : '添加队列' }}
+          {{ batchAction === 'append' ? '添加之中' : '添加队列' }}
         </button>
       </div>
     </div>
@@ -36,7 +36,6 @@
     <div v-if="loading" class="loading-state">正在拉取排行榜列表...</div>
 
     <div v-else class="rank-layout">
-      <!-- 左侧榜单选择器（全部平铺可滚动） -->
       <div class="rank-sidebar">
         <div class="rank-selector">
           <button
@@ -51,7 +50,6 @@
         </div>
       </div>
 
-      <!-- 右侧榜单歌曲（每页 20 首翻页） -->
       <div class="rank-songs-area">
         <div v-if="songsLoading" class="loading-state">正在加载榜单曲目...</div>
         <div v-else-if="songs.length === 0" class="loading-state">暂无榜单曲目</div>
@@ -93,8 +91,7 @@ const songTotal = ref(0);
 const songHasMore = ref(false);
 const loading = ref(true);
 const songsLoading = ref(false);
-const playAllLoading = ref(false);
-const addQueueLoading = ref(false);
+const batchAction = ref<'play' | 'append' | null>(null);
 let rankSeq = 0;
 
 async function loadRanks(forceRefresh = false) {
@@ -192,16 +189,19 @@ async function fetchAllRankSongs(rankId: string): Promise<Track[]> {
   return all;
 }
 
-// 播放全部：按每页 100 首最多拉取 3 页汇总去重后替换播放队列并从第一首开始播放
-async function playWholeRank() {
+async function runRankBatchQueue(mode: 'play' | 'append') {
   if (!currentRankId.value) return;
   const rankId = currentRankId.value;
-  playAllLoading.value = true;
+  batchAction.value = mode;
   try {
     const all = await fetchAllRankSongs(rankId);
     if (currentRankId.value !== rankId) return;
     if (all.length > 0) {
-      await playerStore.setQueue(all, 0);
+      if (mode === 'play') {
+        await playerStore.setQueue(all, 0);
+      } else {
+        await playerStore.appendQueue(all);
+      }
       if (all.length >= 300 && songTotal.value > 300) {
         playerStore.showToast('已加载前 300 首曲目');
       }
@@ -211,30 +211,7 @@ async function playWholeRank() {
   } catch (err) {
     playerStore.showToast(`加载榜单全部曲目失败：${String(err)}`);
   } finally {
-    playAllLoading.value = false;
-  }
-}
-
-// 添加队列：将当前榜单全部歌曲追加到播放队列末尾，不切歌；提示“已添加 N 首”
-async function appendWholeRank() {
-  if (!currentRankId.value) return;
-  const rankId = currentRankId.value;
-  addQueueLoading.value = true;
-  try {
-    const all = await fetchAllRankSongs(rankId);
-    if (currentRankId.value !== rankId) return;
-    if (all.length > 0) {
-      await playerStore.appendQueue(all);
-      if (all.length >= 300 && songTotal.value > 300) {
-        playerStore.showToast('已加载前 300 首曲目');
-      }
-    } else {
-      playerStore.showToast('未获取到榜单曲目');
-    }
-  } catch (err) {
-    playerStore.showToast(`加载榜单全部曲目失败：${String(err)}`);
-  } finally {
-    addQueueLoading.value = false;
+    batchAction.value = null;
   }
 }
 

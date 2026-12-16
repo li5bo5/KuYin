@@ -1,11 +1,3 @@
-//! 原生 Win11 Fluent 风格托盘弹出菜单（1.0.4 重构版）
-//!
-//! 纯 Win32 弹出窗口 + DWM 原生圆角/阴影 + GDI 双缓冲自绘：
-//! - 从上到下顺序：歌曲信息（带 40x40 圆角歌曲封面） -> 横向播放控制（上一首 / 暂停或播放 / 下一首）
-//!   -> 显示主页面 -> 播放模式选择（向右自动展开二级子菜单，当前模式采用圆角背景+主题色加粗高亮，无勾号）
-//!   -> 设置 -> 退出酷音；
-//! - 菜单仅在弹出期间存在于独立线程，点击/失焦/Esc 后立即销毁，不驻留任何 WebView2 或常驻内存。
-
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -43,17 +35,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_MOUSELEAVE_ID: u32 = 0x02A3;
 const OUTSIDE_CHECK_TIMER: usize = 1;
 
-/// 防止重复右键弹出多个菜单
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
-/// 弹出菜单所需的当前播放器状态
 pub struct TrayMenuParams {
     pub is_dark: bool,
     pub title: Option<String>,
     pub subtitle: Option<String>,
     pub is_playing: bool,
     pub mode: String,
-    /// 当前曲目的 40x40 BGRA8 缩略图像素（长度 40 * 40 * 4 = 6400 字节）
     pub cover_bgra: Option<Vec<u8>>,
 }
 
@@ -162,7 +151,6 @@ unsafe fn create_font(face: &str, height_px: i32, weight: i32) -> HFONT {
     CreateFontIndirectW(&lf)
 }
 
-/// 优先使用 Win11 内置 Segoe Fluent Icons，不存在时回退 Win10 的 Segoe MDL2 Assets
 unsafe fn create_icon_font(height_px: i32) -> HFONT {
     let fluent = create_font("Segoe Fluent Icons", height_px, 400);
     let hdc = GetDC(None);
@@ -821,7 +809,6 @@ unsafe fn paint_sub(hwnd: HWND, state: &MenuState) {
         let bottom = top + state.sub_item_height;
         let is_hover = state.hover_sub == Some(idx);
 
-        // 与主界面下拉框保持一致：当前选中模式采用圆角背景高亮 + 主题色加粗文字（无勾号）
         if sub_item.active || is_hover {
             let bg_col = if sub_item.active {
                 p.active_bg
@@ -1125,7 +1112,10 @@ unsafe extern "system" fn sub_wnd_proc(
     }
 }
 
-/// 在当前线程阻塞弹出托盘菜单，返回用户选中的菜单项 id（未选择返回 `None`）
+pub fn is_tray_menu_open() -> bool {
+    MENU_OPEN.load(Ordering::SeqCst)
+}
+
 pub fn show_tray_menu(params: TrayMenuParams) -> Option<&'static str> {
     if MENU_OPEN.swap(true, Ordering::SeqCst) {
         return None;

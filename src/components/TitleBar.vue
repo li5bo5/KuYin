@@ -1,7 +1,6 @@
 <template>
   <header class="titlebar" data-tauri-drag-region>
     <div class="logo-area" data-tauri-drag-region>
-      <!-- 用户提供的 icons/icon.svg 折纸 K 品牌矢量图标 -->
       <svg class="brand-logo" viewBox="0 0 1000 1000" aria-hidden="true">
         <defs>
           <linearGradient id="tbStemGrad" x1="195" y1="195" x2="355" y2="805" gradientUnits="userSpaceOnUse">
@@ -36,7 +35,6 @@
       </button>
     </div>
 
-    <!-- 架构红线（六.2）：300ms 防抖搜索输入 + 实时搜索建议浮层 -->
     <div class="search-box" ref="searchBoxRef">
       <SvgIcon name="search" :size="14" class="search-prefix-icon" />
       <input
@@ -71,7 +69,6 @@
       </div>
     </div>
 
-    <!-- 右上角：用户信息 -> 设置按钮（紧贴用户信息右侧） -> 主题 -> 窗口三键 -->
     <div class="window-controls">
       <button
         class="account-btn"
@@ -93,7 +90,6 @@
         </span>
       </button>
 
-      <!-- 用户信息右侧紧邻设置按钮 -->
       <button
         :class="['control-btn', { active: appStore.currentTab === 'settings' }]"
         @click="appStore.setTab('settings')"
@@ -389,8 +385,6 @@ onUnmounted(() => {
   padding: 0 8px 0 14px;
   background: var(--bg-card);
   border-bottom: 1px solid var(--border-divider);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
   z-index: 120;
 }
 

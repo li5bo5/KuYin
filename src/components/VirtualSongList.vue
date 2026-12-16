@@ -1,6 +1,5 @@
 <template>
   <div class="song-list-shell" ref="shellRef">
-    <!-- Ctrl+F 唤出的轻量列表内过滤栏 -->
     <div v-if="showFilterBar" class="inline-filter-bar">
       <SvgIcon name="search" :size="14" class="filter-icon" />
       <input
@@ -15,7 +14,6 @@
       </button>
     </div>
 
-    <!-- 定高 56px 歌曲列表视口（每页最多 20 首，挂载 DOM 节点恒定 ≤ 20 个，严守 ≤ 25 红线） -->
     <div class="virtual-list-container" ref="containerRef" @scroll="closeContextMenu">
       <div v-if="displaySongs.length === 0" class="empty-tip">
         暂无匹配曲目
@@ -29,7 +27,6 @@
       >
         <span class="col-index">{{ baseIndex + idx + 1 }}</span>
 
-        <!-- 架构红线（五.2）：强制替换 {size} 为 100 缩略图，携带 lazy/async 与 @error 占位兜底 -->
         <div class="col-cover">
           <img
             v-if="song.cover_url && !brokenCovers[song.hash]"
@@ -85,7 +82,6 @@
       </div>
     </div>
 
-    <!-- 全局 >20 自动翻页栏（支持本地分页与服务端分页） -->
     <div v-if="showPagination" class="fluent-pagination list-pager">
       <button
         class="fluent-btn pager-btn"
@@ -115,7 +111,6 @@
       </button>
     </div>
 
-    <!-- 轻量右键上下文菜单 -->
     <div
       v-if="ctxMenu.visible && ctxMenu.song"
       class="ctx-menu"
@@ -421,8 +416,18 @@ function handleGlobalKeydown(e: KeyboardEvent) {
   }
 }
 
+watch(
+  () => ctxMenu.visible,
+  (visible) => {
+    if (visible) {
+      window.addEventListener('mousedown', closeContextMenu);
+    } else {
+      window.removeEventListener('mousedown', closeContextMenu);
+    }
+  }
+);
+
 onMounted(() => {
-  window.addEventListener('mousedown', closeContextMenu);
   window.addEventListener('keydown', handleGlobalKeydown);
 });
 
